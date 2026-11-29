@@ -539,7 +539,7 @@ class ThreadsHttpClient:
                         continue
                     if exc.status in (403, 429) or exc.status >= 500:
                         self.stats["blocked"] += 1
-                        pool.ban(proxy, 300.0 if exc.status == 429 else pool_cooldown())
+                        pool.ban(proxy, 300.0 if exc.status == 429 else self._pool_cooldown())
                     continue
                 except Exception as exc:  # noqa: BLE001 - transport problems, same handling as for pages
                     self.stats["transport_errors"] += 1
