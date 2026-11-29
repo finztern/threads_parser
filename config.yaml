@@ -70,6 +70,15 @@ http_attempts: 3
 http_timeout_seconds: 20
 # A proxy that failed/was blocked is skipped for this long.
 proxy_cooldown_seconds: 120
+# Quality-based proxy choice: the better (success rate / latency) of two random available proxies instead of plain
+# round-robin. No proxy gets more than ~2x its share of the available ones. false = the old round-robin.
+# Model (tests/test_proxy_scoring.py): no change on uniform proxies, +15-20% good pages per request slot-second
+# when proxy latencies differ. Not measured on real traffic yet: compare `http cycle` req/s and `proxy quality`.
+proxy_scoring: true
+# Per-proxy timeout = 3x its typical latency (min 5 s, never above static_timeout_seconds / http_timeout_seconds).
+# Frees slots sooner on a hanging proxy, but a too short timeout turns a slow page into a failure and a ban:
+# keep false until A/B-tested (watch `timeouts` and `proxies_ok` in the `http cycle` line).
+proxy_adaptive_timeout: false
 # A proxy that timed out / refused the connection is skipped much longer.
 proxy_error_cooldown_seconds: 600
 # Page parsing runs in N separate processes (~80 MB RAM each) so the event-loop core only does

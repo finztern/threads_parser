@@ -300,11 +300,15 @@ class ThreadsHttpClient:
                 self.stats["requests"] += 1
                 src = self._pool.source(proxy) if hasattr(self._pool, "source") else "pool"
                 request_timeout = self._static_timeout if (src in ("static", "vpn") and self._static_timeout > 0) else self._timeout
+                if hasattr(self._pool, "timeout_for"):
+                    request_timeout = self._pool.timeout_for(proxy, request_timeout)  # fast proxies give up on a hang sooner
                 self.stats[f"src_{src}_requests"] += 1
+                t_request = time.monotonic()
                 try:
                     response = await self._get(proxy, src, url, request_timeout)
                 except Exception as exc:
                     error = exc
+                latency = time.monotonic() - t_request
 
             if error is not None:
                 exc = error
@@ -366,7 +370,7 @@ class ThreadsHttpClient:
                 last = "failed"
                 continue
 
-            self._pool.ok(proxy)
+            self._pool.ok(proxy, latency)
             self.stats[f"src_{src}_ok"] += 1
             items = await self._parse(parse, body, arg)
             if items:
@@ -519,7 +523,10 @@ class ThreadsHttpClient:
                 self.stats["requests"] += 1
                 src = pool.source(proxy) if hasattr(pool, "source") else "pool"
                 timeout = self._static_timeout if (src in ("static", "vpn") and self._static_timeout > 0) else self._timeout
+                if hasattr(pool, "timeout_for"):
+                    timeout = pool.timeout_for(proxy, timeout)
                 self.stats[f"src_{src}_requests"] += 1
+                t_request = time.monotonic()
                 try:
                     body = await self._gql_request(proxy, make, timeout)
                 except _GqlRejected as exc:
@@ -561,7 +568,7 @@ class ThreadsHttpClient:
                 kind = "search" if parse_fn is parse_graphql_search else "tab" if tab else "replies"
                 self.error_kinds[f"gql {kind} bad answer: " + re.sub(r"\d+", "N", body[:110].decode("utf-8", "replace"))] += 1
                 continue  # not a replies answer (error JSON, rate limit): try another proxy
-            pool.ok(proxy)
+            pool.ok(proxy, time.monotonic() - t_request)
             self.stats[f"src_{src}_ok"] += 1
             self.stats["gql_comments"] += len(posts)
             return "ok", posts, cursor, has_next

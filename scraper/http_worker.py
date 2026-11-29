@@ -308,6 +308,9 @@ async def http_runner(
                 client.set_concurrency(concurrency)
                 if isinstance(pool, MixedPool):
                     pool.set_share(float(cfg.get("static_proxy_share", 0.0)))  # hot-reloaded from config.yaml
+                if hasattr(pool, "set_scoring"):
+                    pool.set_scoring(bool(cfg.get("proxy_scoring", True)))  # hot-reloaded: false = plain round-robin
+                    pool.set_adaptive_timeout(bool(cfg.get("proxy_adaptive_timeout", False)))
                 client.set_session_reuse(
                     bool(cfg.get("reuse_sessions", True)),
                     int(cfg.get("session_max_uses", 300)),
@@ -594,6 +597,13 @@ async def http_runner(
                     totals["sent"] / max(time.monotonic() - cycle_start, 0.001),
                     delta.get("requests", 0) / max(time.monotonic() - cycle_start, 0.001),
                 )
+                if hasattr(pool, "quality_summary"):
+                    scored, median_latency, weak = pool.quality_summary()
+                    if scored:
+                        LOGGER.info(
+                            "proxy quality: scored=%d median_latency=%.1fs weak(success<50%%)=%.0f%%",
+                            scored, median_latency, weak * 100,
+                        )
                 LOGGER.info(
                     "replies tab: pages=%d (ok=%d empty=%d failed=%d walled=%d) fresh=%d new=%d = %.2f new/page",
                     totals["tab_pages"],
