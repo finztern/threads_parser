@@ -30,6 +30,7 @@ from scraper.tor_pool import TorPool
 from scraper.vpn import VpnPool, load_nodes, make_vpn_probe, make_vpn_url_check_poster
 from scraper.state import SeenCache, TokenBucket
 from scraper.pipeline import configure_url_check, set_url_check_poster
+from scraper.url_check_nodes import UrlCheckNodes, endpoint_is_local, resolve_url_check_mode
 from scraper.worker import AGE_LABELS, dispatch_posts
 
 
@@ -198,10 +199,39 @@ async def http_runner(
     # url-check: VPN nodes from vpn_nodes.txt (fastest healthy one, automatic replacement) when the file
     # has nodes; otherwise through the proxy pool (fresh proxy + connection per request).
     # url_check_direct (default on): the url-check API is called straight from this host (no VPN, no proxy).
-    vpn = None if cfg.get("url_check_direct", True) else await _start_vpn(cfg)
-    if cfg.get("url_check_direct", True):
-        LOGGER.info("url-check: direct from this host (url_check_direct: false switches to VPN nodes / proxy pool)")
+    # url_check_mode (read at start): host = straight from this machine, vpn = through the fastest VPN nodes of the
+    # subscription (they keep parsing too), legacy = vpn_nodes.txt / the whole proxy pool (old url_check_direct: false).
+    url_mode = resolve_url_check_mode(cfg)
+    url_nodes: UrlCheckNodes | None = None
+    if url_mode == "vpn":
+        if endpoint_is_local(cfg.get("url_check_endpoint", "")):
+            LOGGER.warning(
+                "url_check_mode: vpn, but url_check_endpoint is on this host/LAN, which VPN nodes cannot reach: "
+                "url-check goes direct from this host"
+            )
+            url_mode = "host"
+        elif not (cfg.get("vpn_sources") or os.getenv("VPN_SOURCES_EXTRA", "").strip()) or not isinstance(pool, MixedPool):
+            LOGGER.warning("url_check_mode: vpn needs a VPN subscription (VPN_SOURCES_EXTRA / vpn_sources): url-check goes direct from this host")
+            url_mode = "host"
+        else:
+            url_nodes = UrlCheckNodes(
+                cfg["url_check_endpoint"],
+                nodes=int(cfg.get("url_check_vpn_nodes", 10)),
+                timeout=float(cfg.get("url_check_timeout_seconds", 10)),
+                fallback_host=bool(cfg.get("url_check_vpn_fallback_host", True)),
+                cooldown_seconds=float(cfg.get("url_check_vpn_cooldown_seconds", 60)),
+            )
+            set_url_check_poster(url_nodes.poster())
+            LOGGER.info(
+                "url-check: through the %d fastest VPN nodes once the subscription is harvested (%s meanwhile)",
+                url_nodes._want, "this host" if url_nodes._fallback_host else "nothing is sent",  # noqa: SLF001
+            )
+    vpn = None if url_mode != "legacy" else await _start_vpn(cfg)
+    if url_mode == "host":
+        LOGGER.info("url-check: direct from this host (url_check_mode: vpn routes it through the fastest VPN nodes)")
         set_url_check_poster(None)
+    elif url_mode == "vpn":
+        pass  # poster already set above
     elif vpn is not None:
         set_url_check_poster(make_vpn_url_check_poster(vpn))
     else:
@@ -212,7 +242,7 @@ async def http_runner(
     tune: dict = {"conc": None, "cfg_conc": None, "prev_conc": None, "prev_rps": 0.0, "hold": 0}
     lag_task = asyncio.create_task(_lag_monitor(loop_lag))
     harvest_task = asyncio.create_task(_harvest_loop(pool, config_store, stop_event)) if isinstance(pool, MixedPool) else None
-    vpn_task = asyncio.create_task(_vpn_loop(pool, config_store, stop_event)) if isinstance(pool, MixedPool) else None
+    vpn_task = asyncio.create_task(_vpn_loop(pool, config_store, stop_event, url_nodes)) if isinstance(pool, MixedPool) else None
     profile_task = None
     if float(os.getenv("PROFILE_SECONDS", "0") or 0) > 0:
         from scraper.profiling import profile_main_thread
@@ -844,7 +874,9 @@ async def _harvest_loop(pool: MixedPool, config_store: ConfigStore, stop_event: 
         await _sleep(stop_event, max(5.0, float(cfg.get("proxy_refresh_minutes", 30))) * 60)
 
 
-async def _vpn_loop(pool: MixedPool, config_store: ConfigStore, stop_event: asyncio.Event) -> None:
+async def _vpn_loop(
+    pool: MixedPool, config_store: ConfigStore, stop_event: asyncio.Event, url_nodes: UrlCheckNodes | None = None
+) -> None:
     """Free vless nodes: refresh the list every `vpn_refresh_minutes`; each refresh uses its own port range so the
     old Xray keeps serving until the new list is in the pool."""
     from scraper.vpn_harvest import harvest_nodes, stop_xray, xray_tail
@@ -865,6 +897,13 @@ async def _vpn_loop(pool: MixedPool, config_store: ConfigStore, stop_event: asyn
                     proxies, proc = [], None
                 if proxies:
                     pool.update_static(proxies, part="vpn")
+                    if url_nodes is not None:
+                        try:  # the harvest lists the nodes fastest first; probe the best few with the real url-check call
+                            await url_nodes.refresh(proxies)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            LOGGER.exception("url-check node selection failed")
                     previous, current = current, proc
                     flip += 1
                     stop_xray(previous)

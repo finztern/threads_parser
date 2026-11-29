@@ -126,6 +126,18 @@ batch_max_items: 200
 # collector. Empty string disables the check. Errors never block sending.
 url_check_endpoint: "https://url-check.exorde.network/v1/check"
 url_check_timeout_seconds: 10
+# Where the url-check API is called from (read at start):
+#   host   - straight from this machine (default)
+#   vpn    - through the `url_check_vpn_nodes` fastest VPN nodes of your subscription; each node is probed with the real
+#            url-check call, requests go to the better of two random nodes, a failing node rests, so there is no single
+#            point of failure. The same nodes keep parsing too. Needs VPN_SOURCES_EXTRA / vpn_sources, and a url-check
+#            API that is reachable from the internet (a mock collector on 127.0.0.1 is detected: it stays on host).
+#   legacy - vpn_nodes.txt / the whole proxy pool (what url_check_direct: false used to do)
+# Without url_check_mode the old url_check_direct (default true = host) decides.
+url_check_mode: host
+url_check_vpn_nodes: 10  # how many of the fastest nodes serve url-check
+url_check_vpn_fallback_host: true  # no node works -> check from this host (false: send nothing until a node works)
+url_check_vpn_cooldown_seconds: 60  # a node that failed a request rests this long
 
 # In-memory dedup cache size .
 seen_cache_size: 300000
