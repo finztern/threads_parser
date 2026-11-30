@@ -11,7 +11,7 @@
 #   report  only the report (any time later: the window is the last WAIT_MIN+10 minutes)
 # Settings: BRANCH, NAME (default threads_parser_new), RPS (cap of the new one while both run, 20), PARSER_CPUS (1.0),
 #   WAIT_MIN (25), LOG_LINES (key log lines per container, 45), DRY_RUN=1 (print, do not start containers).
-# Nothing is written in the running parser's directory. The report is also saved to ../$NAME/report.txt.
+# Nothing is written in the running parser's directory. The report is also saved to ../${NAME}_report.txt.
 set -uo pipefail
 
 MODE="${1:-all}"
@@ -24,7 +24,7 @@ export BRANCH NAME DRY_RUN
 
 SRC="$PWD"
 DEST="$(dirname "$SRC")/$NAME"
-REPORT="$DEST/report.txt"
+REPORT="$(dirname "$SRC")/${NAME}_report.txt"   # next to the project directories, not inside any of them
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -f "$SRC/docker-compose.yml" ] || die "run this from the project root (docker-compose.yml not found in $SRC)"
@@ -89,7 +89,7 @@ section_container() {  # section_container label id
     [ "$s" -lt 3 ] && sleep 4
   done
   echo "--- processes (cpu is the average since the process started)"
-  docker top "$id" -eo pid,pcpu,rss,comm 2>&1 | sort -k2 -nr | head -6
+  docker top "$id" -eo pid,pcpu,rss,comm 2>&1 | { IFS= read -r header; echo "$header"; sort -k2 -nr | head -5; }
   echo "--- state files"
   docker exec "$id" sh -c 'ls -l /app/data 2>/dev/null | tail -n +2 | awk "{print \$5, \$9}"' 2>&1 | head -12
   echo "--- key log lines (last $LOG_LINES of the last $((WAIT_MIN + 10)) minutes)"
@@ -100,7 +100,6 @@ section_container() {  # section_container label id
 
 report() {
   command -v docker >/dev/null || die "docker not found"
-  mkdir -p "$DEST" 2>/dev/null || true
   {
     echo "REPORT $(date '+%Y-%m-%d %H:%M:%S %Z')  host: $(nproc) cpus, $(free -m 2>/dev/null | awk '/Mem:/ {print $2" MB ram, "$7" MB available"}'), load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
     echo "old dir: $SRC @ $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null)   new dir: $DEST @ $(git -C "$DEST" rev-parse --short HEAD 2>/dev/null)"
