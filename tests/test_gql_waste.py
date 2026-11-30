@@ -108,6 +108,7 @@ class HiddenUser(unittest.TestCase):
         self.assertEqual(client.stats["gql_tab_no_user"], 1)
         self.assertEqual(client.stats["gql_tab_skipped"], 1)
         self.assertEqual(client.stats["gql_bad_answer"], 0)
+        self.assertEqual(client._hidden_examples, ["ghost"])
         client.close()
 
     def test_skip_expires(self):

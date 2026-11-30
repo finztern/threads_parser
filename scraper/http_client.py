@@ -143,6 +143,7 @@ class ThreadsHttpClient:
         # Users the anonymous GraphQL tab query answered "cannot see user" for: username -> skip until (monotonic).
         self._gql_tab_skip: dict[str, float] = {}
         self._tab_skip_seconds = 6 * 3600.0
+        self._hidden_examples: list[str] = []  # a few usernames per cycle, for the log (to open them in a browser)
         self._tab_gql = False  # Replies tab through GraphQL (set by the worker from config graphql_tabs)
         self._tab_first = 5
         self._direct_pool = DirectPool()
@@ -497,6 +498,8 @@ class ThreadsHttpClient:
         if label == "ok":
             self.stats["gql_tab_ok"] += 1
         elif label == "no_user":
+            if len(self._hidden_examples) < 5:
+                self._hidden_examples.append(username)
             if len(self._gql_tab_skip) > 50_000:  # drop the expired ones
                 now = time.monotonic()
                 self._gql_tab_skip = {u: t for u, t in self._gql_tab_skip.items() if t > now}

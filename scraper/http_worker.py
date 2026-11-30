@@ -759,13 +759,15 @@ async def http_runner(
                     )
                 if delta.get("gql_tab_ok") or delta.get("gql_tab_fallback"):
                     LOGGER.info(
-                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d), known userIDs=%d",
+                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d), known userIDs=%d, hidden e.g. %s",
                         delta.get("gql_tab_ok", 0),
                         delta.get("gql_tab_fallback", 0),
                         delta.get("gql_tab_no_user", 0),
                         delta.get("gql_tab_skipped", 0),
                         len(client._user_ids),
+                        ", ".join("@" + u for u in client._hidden_examples) or "-",
                     )
+                    client._hidden_examples.clear()
                 if delta.get("pages_gql") or delta.get("gql_boot") or delta.get("gql_fallback"):
                     LOGGER.info(
                         "graphql replies: pages=%d x %.0f KB, comments=%d, bootstrap=%d (%.0f KB each), rejected=%d, bad_answer=%d, fallback_to_page=%d",
