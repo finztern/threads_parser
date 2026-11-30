@@ -15,6 +15,7 @@ State is a small JSON file so restarts do not start from zero.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -79,6 +80,7 @@ class HotPosts:
         self._max_posts = max_posts
         self._posts: dict[str, _Post] = {}  # key: post pk
         self._dirty = False
+        self._saving = False
         self._last_saved = 0.0
 
     def __len__(self) -> int:
@@ -115,14 +117,40 @@ class HotPosts:
             }
         }
         try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._file.with_suffix(".tmp")
-            tmp.write_bytes(dump_bytes(data))
-            os.replace(tmp, self._file)
+            self._write(data)
             self._dirty = False
             self._last_saved = time.monotonic()
         except OSError:
             LOGGER.exception("hot posts: could not write %s", self._file)
+
+    def _write(self, data: dict) -> None:
+        self._file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._file.with_suffix(".tmp")
+        tmp.write_bytes(dump_bytes(data))
+        os.replace(tmp, self._file)
+
+    async def save_async(self, force: bool = False) -> None:
+        """Same file as save(), without stalling the event loop (snapshot in slices, file written in a thread)."""
+        if not self._file or not self._dirty or self._saving:
+            return
+        if not force and time.monotonic() - self._last_saved < 120:
+            return
+        self._saving = True
+        self._dirty = False  # changes made while the slices run mark it dirty again
+        try:
+            items = list(self._posts.items())
+            posts: dict = {}
+            for start in range(0, len(items), 5000):
+                for pk, p in items[start : start + 5000]:
+                    posts[pk] = [p.username, p.code, round(p.created), p.seen, p.fetched, round(p.gain, 2), p.misses, round(p.next_due)]
+                await asyncio.sleep(0)
+            await asyncio.to_thread(self._write, {"posts": posts})
+            self._last_saved = time.monotonic()
+        except OSError:
+            self._dirty = True
+            LOGGER.exception("hot posts: could not write %s", self._file)
+        finally:
+            self._saving = False
 
     # ---- input from profile pages --------------------------------------------------------------
     def observe(self, posts: list, now: float | None = None) -> int:

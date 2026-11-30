@@ -139,6 +139,10 @@ async def http_runner(
         concurrency=int(cfg.get("http_concurrency", 30)),
         static_timeout=float(cfg.get("static_timeout_seconds", 12)),
     )
+    user_ids_path = _resolve(cfg.get("user_ids_file", "data/user_ids.json"))
+    loaded_ids = client.load_user_ids(user_ids_path)
+    if loaded_ids:
+        LOGGER.info("user ids: %d loaded from %s (the GraphQL Replies tab needs them)", loaded_ids, user_ids_path)
     tracker = ReplyTracker()
 
     owner = make_owner(os.getenv("PARSER_SHARD", ""))
@@ -397,6 +401,7 @@ async def http_runner(
                             # The user's own replies (Replies tab): by far the best new-per-request source.
                             if tab_on and label in ("ok", ""):
                                 client._tab_gql = bool(cfg.get("graphql_tabs", False))
+                                client._tab_skip_seconds = float(cfg.get("graphql_tab_skip_hours", 6)) * 3600.0
                                 client._tab_first = int(cfg.get("graphql_tab_first", 5))
                                 try:
                                     tab_label, tab_posts = await client.fetch_user_replies(username)
@@ -572,9 +577,10 @@ async def http_runner(
                     await job_done.wait()
                 if hot is not None:
                     hot.expire()
-                    hot.save()
+                    await hot.save_async()  # snapshot in slices + a writer thread: no multi-second loop stalls
                 if discovery_on:
-                    registry.save()
+                    await registry.save_async()
+                await client.save_user_ids(user_ids_path)
 
                 delta = {k: client.stats[k] - stats_before[k] for k in client.stats}
                 rs = registry.stats()
@@ -753,9 +759,11 @@ async def http_runner(
                     )
                 if delta.get("gql_tab_ok") or delta.get("gql_tab_fallback"):
                     LOGGER.info(
-                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet or rejected), known userIDs=%d",
+                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d), known userIDs=%d",
                         delta.get("gql_tab_ok", 0),
                         delta.get("gql_tab_fallback", 0),
+                        delta.get("gql_tab_no_user", 0),
+                        delta.get("gql_tab_skipped", 0),
                         len(client._user_ids),
                     )
                 if delta.get("pages_gql") or delta.get("gql_boot") or delta.get("gql_fallback"):
@@ -802,6 +810,7 @@ async def http_runner(
             if vpn is not None:
                 await vpn.close()
             client.close()
+            client.save_user_ids_sync(user_ids_path)
             if discovery_on:
                 registry.save(force=True)
             if hot is not None:
