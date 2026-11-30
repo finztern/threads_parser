@@ -15,6 +15,7 @@ State is persisted to a JSON file so restarts keep the list.
 """
 from __future__ import annotations
 
+import asyncio
 import heapq
 import json
 import os
@@ -63,6 +64,7 @@ class TargetRegistry:
         self._dead: set[str] = set()
         self._last_saved = 0.0
         self._dirty = False
+        self._saving = False
 
     # ---- persistence -------------------------------------------------
     def load(self) -> None:
@@ -100,14 +102,42 @@ class TargetRegistry:
             "dead": sorted(self._dead),
         }
         try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._file.with_suffix(".tmp")
-            tmp.write_bytes(dump_bytes(data))
-            os.replace(tmp, self._file)
+            self._write(data)
             self._dirty = False
             self._last_saved = time.monotonic()
         except OSError:
             LOGGER.exception("discovery: could not write %s", self._file)
+
+    def _write(self, data: dict) -> None:
+        self._file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._file.with_suffix(".tmp")
+        tmp.write_bytes(dump_bytes(data))
+        os.replace(tmp, self._file)
+
+    async def save_async(self, force: bool = False) -> None:
+        """Same file as save(), without stalling the event loop: building the snapshot of ~200k targets took ~0.5 s in
+        one go, so it is built in slices that give the loop a turn in between, and the file is written in a thread."""
+        if not self._file or not self._dirty or self._saving:
+            return
+        if not force and time.monotonic() - self._last_saved < 60:
+            return
+        self._saving = True
+        self._dirty = False  # changes made while the slices run mark it dirty again
+        try:
+            items = [(n, t) for n, t in self._targets.items() if not t.seed]
+            dead = sorted(self._dead)
+            targets: dict = {}
+            for start in range(0, len(items), 5000):
+                for n, t in items[start : start + 5000]:
+                    targets[n] = [round(t.interval, 1), round(t.next_due, 1), t.scrapes, t.fresh_total, round(t.yield_ema, 2)]
+                await asyncio.sleep(0)
+            await asyncio.to_thread(self._write, {"targets": targets, "dead": dead})
+            self._last_saved = time.monotonic()
+        except OSError:
+            self._dirty = True
+            LOGGER.exception("discovery: could not write %s", self._file)
+        finally:
+            self._saving = False
 
     # ---- membership ----------------------------------------------------
     def sync_seeds(self, names: list[str]) -> None:

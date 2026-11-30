@@ -9,11 +9,13 @@ in scraper/threads_parse.py (nothing is invented).
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 import multiprocessing
 import os
 import re
+from pathlib import Path
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -30,6 +32,7 @@ from scraper.threads_parse import (
     parse_shm,
 )
 from scraper.constants import LOGGER
+from scraper.jsonfast import dump_bytes
 from scraper.pipeline import RawThreadsPost
 from scraper.threads_graphql import (
     BOOT_URL,
@@ -135,6 +138,12 @@ class ThreadsHttpClient:
         self._gql: dict[str, _GqlSession] = {}
         self._gql_uses_limit = 150
         self._user_ids: dict[str, str] = {}  # username (lower) -> numeric id, learned from parsed pages
+        self._user_ids_dirty = False
+        self._user_ids_saved = float("-inf")  # not 0.0: time.monotonic() can be < min_interval right after boot
+        # Users the anonymous GraphQL tab query answered "cannot see user" for: username -> skip until (monotonic).
+        self._gql_tab_skip: dict[str, float] = {}
+        self._tab_skip_seconds = 6 * 3600.0
+        self._hidden_examples: list[str] = []  # a few usernames per cycle, for the log (to open them in a browser)
         self._tab_gql = False  # Replies tab through GraphQL (set by the worker from config graphql_tabs)
         self._tab_first = 5
         self._direct_pool = DirectPool()
@@ -300,11 +309,15 @@ class ThreadsHttpClient:
                 self.stats["requests"] += 1
                 src = self._pool.source(proxy) if hasattr(self._pool, "source") else "pool"
                 request_timeout = self._static_timeout if (src in ("static", "vpn") and self._static_timeout > 0) else self._timeout
+                if hasattr(self._pool, "timeout_for"):
+                    request_timeout = self._pool.timeout_for(proxy, request_timeout)  # fast proxies give up on a hang sooner
                 self.stats[f"src_{src}_requests"] += 1
+                t_request = time.monotonic()
                 try:
                     response = await self._get(proxy, src, url, request_timeout)
                 except Exception as exc:
                     error = exc
+                latency = time.monotonic() - t_request
 
             if error is not None:
                 exc = error
@@ -366,7 +379,7 @@ class ThreadsHttpClient:
                 last = "failed"
                 continue
 
-            self._pool.ok(proxy)
+            self._pool.ok(proxy, latency)
             self.stats[f"src_{src}_ok"] += 1
             items = await self._parse(parse, body, arg)
             if items:
@@ -468,6 +481,12 @@ class ThreadsHttpClient:
         user_id = self._user_ids.get(username.lower())
         if not user_id:
             return "failed", []
+        skip_until = self._gql_tab_skip.get(username.lower())
+        if skip_until is not None:
+            if skip_until > time.monotonic():
+                self.stats["gql_tab_skipped"] += 1
+                return "failed", []  # the page fetch handles this user; no doomed GraphQL request
+            del self._gql_tab_skip[username.lower()]
         page_url = f"{THREADS_BASE_URL}/@{username}/replies"
         first = self._tab_first
 
@@ -478,6 +497,14 @@ class ThreadsHttpClient:
         label, posts, _cursor, _more = await self._gql_run(make, parse_graphql_tab, username, tab=True)
         if label == "ok":
             self.stats["gql_tab_ok"] += 1
+        elif label == "no_user":
+            if len(self._hidden_examples) < 5:
+                self._hidden_examples.append(username)
+            if len(self._gql_tab_skip) > 50_000:  # drop the expired ones
+                now = time.monotonic()
+                self._gql_tab_skip = {u: t for u, t in self._gql_tab_skip.items() if t > now}
+            self._gql_tab_skip[username.lower()] = time.monotonic() + self._tab_skip_seconds
+            return "failed", []
         return label, posts
 
     async def fetch_search(self, word: str) -> tuple[str, list[RawThreadsPost]]:
@@ -500,9 +527,46 @@ class ThreadsHttpClient:
         for post in posts:
             pk = getattr(post, "author_pk", "")
             if pk and post.username:
-                if len(self._user_ids) > 300_000 and post.username.lower() not in self._user_ids:
+                key = post.username.lower()
+                if len(self._user_ids) > 300_000 and key not in self._user_ids:
                     continue
-                self._user_ids[post.username.lower()] = pk
+                if self._user_ids.get(key) != pk:
+                    self._user_ids[key] = pk
+                    self._user_ids_dirty = True
+
+    # --- userIDs survive a restart (otherwise every Replies tab goes back to the 1 MB page until they are relearned) ---
+    def load_user_ids(self, path: Path) -> int:
+        try:
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict):
+                self._user_ids.update({str(k): str(v) for k, v in data.items() if k and v})
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            LOGGER.warning("user ids: could not read %s, starting empty", path)
+            return 0
+        self._user_ids_dirty = False
+        return len(self._user_ids)
+
+    def save_user_ids_sync(self, path: Path) -> None:
+        if not self._user_ids_dirty:
+            return
+        snapshot = dict(self._user_ids)  # one C-level copy: consistent, ~10 ms for 300k entries
+        self._user_ids_dirty = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(dump_bytes(snapshot))
+            os.replace(tmp, path)
+        except OSError:
+            self._user_ids_dirty = True
+            LOGGER.exception("user ids: could not write %s", path)
+
+    async def save_user_ids(self, path: Path, min_interval: float = 300.0) -> None:
+        if not self._user_ids_dirty or time.monotonic() - self._user_ids_saved < min_interval:
+            return
+        self._user_ids_saved = time.monotonic()
+        await asyncio.to_thread(self.save_user_ids_sync, path)
 
     async def _gql_run(self, make, parse_fn, arg: str, tab: bool = False, direct: bool = False):
         """Shared transport of both GraphQL queries: (label, posts, cursor, has_next)."""
@@ -519,7 +583,10 @@ class ThreadsHttpClient:
                 self.stats["requests"] += 1
                 src = pool.source(proxy) if hasattr(pool, "source") else "pool"
                 timeout = self._static_timeout if (src in ("static", "vpn") and self._static_timeout > 0) else self._timeout
+                if hasattr(pool, "timeout_for"):
+                    timeout = pool.timeout_for(proxy, timeout)
                 self.stats[f"src_{src}_requests"] += 1
+                t_request = time.monotonic()
                 try:
                     body = await self._gql_request(proxy, make, timeout)
                 except _GqlRejected as exc:
@@ -532,7 +599,7 @@ class ThreadsHttpClient:
                         continue
                     if exc.status in (403, 429) or exc.status >= 500:
                         self.stats["blocked"] += 1
-                        pool.ban(proxy, 300.0 if exc.status == 429 else pool_cooldown())
+                        pool.ban(proxy, 300.0 if exc.status == 429 else self._pool_cooldown())
                     continue
                 except Exception as exc:  # noqa: BLE001 - transport problems, same handling as for pages
                     self.stats["transport_errors"] += 1
@@ -557,11 +624,17 @@ class ThreadsHttpClient:
             else:
                 ok, posts, cursor, has_next = await self._parse(parse_fn, body, arg)
             if not ok:
+                if parse_fn is parse_graphql_tab and b"cannot see user" in body[:400]:
+                    # An answer about the USER, not about this exit: another proxy gives the same answer, so do not
+                    # burn the remaining attempts on it (they were ~25% of all requests).
+                    self.stats["gql_tab_no_user"] += 1
+                    pool.ok(proxy, time.monotonic() - t_request)
+                    return "no_user", [], None, False
                 self.stats["gql_bad_answer"] += 1
                 kind = "search" if parse_fn is parse_graphql_search else "tab" if tab else "replies"
                 self.error_kinds[f"gql {kind} bad answer: " + re.sub(r"\d+", "N", body[:110].decode("utf-8", "replace"))] += 1
                 continue  # not a replies answer (error JSON, rate limit): try another proxy
-            pool.ok(proxy)
+            pool.ok(proxy, time.monotonic() - t_request)
             self.stats[f"src_{src}_ok"] += 1
             self.stats["gql_comments"] += len(posts)
             return "ok", posts, cursor, has_next

@@ -67,7 +67,7 @@ class DirectPool:
     def ban(self, proxy: str, seconds: float = 0.0) -> None:
         pass
 
-    def ok(self, proxy: str) -> None:
+    def ok(self, proxy: str, latency: float | None = None) -> None:
         pass
 
     def source(self, proxy: str) -> str:
@@ -104,6 +104,10 @@ class ProxyPool:
         self._idx = 0
         self._cooldown = cooldown_seconds
         self._banned_until: dict[str, float] = {}
+        # Quality tracking (see next()/ok()/ban()): proxy -> [success EMA, latency EMA in seconds or None].
+        self._stat: dict[str, list] = {}
+        self._scoring = True
+        self._adaptive_timeout = False  # off until measured on real traffic: a too short timeout turns slow pages into bans
 
     def __len__(self) -> int:
         return len(self._proxies)
@@ -131,10 +135,75 @@ class ProxyPool:
             LOGGER.warning("proxies file: %d unparseable line(s) skipped", skipped)
         return cls(proxies, cooldown_seconds)
 
+    # --- quality scoring -------------------------------------------------------------------------
+    # Throughput of the client is (request slots) / (time a slot is held). A free proxy that times out holds a
+    # slot for the whole timeout and returns nothing, so blind round-robin spends most slots on the worst proxies.
+    # next() therefore takes the better of two random proxies ("power of two choices"): quality wins, and no proxy
+    # can get more than ~2x its fair share of the traffic (so a good exit is not burned by Threads' per-IP limits).
+    _EMA_SUCCESS = 0.15  # weight of the newest outcome in the success rate
+    _EMA_LATENCY = 0.2  # weight of the newest latency
+    _DEFAULT_LATENCY = 1.5  # an unknown proxy is assumed to be average, so it gets tried
+
+    def set_scoring(self, enabled: bool) -> None:
+        """Hot-reloadable switch (config proxy_scoring). False = the old plain round-robin."""
+        self._scoring = bool(enabled)
+
+    def set_adaptive_timeout(self, enabled: bool) -> None:
+        """Hot-reloadable switch (config proxy_adaptive_timeout) for timeout_for()."""
+        self._adaptive_timeout = bool(enabled)
+
+    def _score(self, proxy: str) -> float:
+        stat = self._stat.get(proxy)
+        if stat is None:
+            return 1.0 / (0.3 + self._DEFAULT_LATENCY)
+        latency = stat[1] if stat[1] is not None else self._DEFAULT_LATENCY
+        return stat[0] / (0.3 + latency)
+
+    def _record(self, proxy: str, success: bool, latency: float | None = None) -> None:
+        stat = self._stat.get(proxy)
+        if stat is None:
+            stat = self._stat[proxy] = [1.0, None]
+        stat[0] += self._EMA_SUCCESS * ((1.0 if success else 0.0) - stat[0])
+        if success and latency is not None and latency > 0:
+            stat[1] = latency if stat[1] is None else stat[1] + self._EMA_LATENCY * (latency - stat[1])
+
+    def timeout_for(self, proxy: str, cap: float, floor: float = 5.0) -> float:
+        """Request timeout for this proxy: 3x its typical latency, never above `cap` (the configured timeout) and
+        never below `floor`. A proxy that is usually fast but hangs now frees its slot sooner. Only with
+        proxy_adaptive_timeout; otherwise (and for proxies without history) the configured timeout."""
+        stat = self._stat.get(proxy)
+        if not self._adaptive_timeout or stat is None or stat[1] is None:
+            return cap
+        return min(cap, max(floor, 3.0 * stat[1]))
+
+    def quality_summary(self) -> tuple[int, float, float]:
+        """(proxies with data, median latency of those, share of them with success rate < 0.5) for the log."""
+        latencies = sorted(s[1] for s in self._stat.values() if s[1] is not None)
+        total = len(self._stat)
+        if not total:
+            return 0, 0.0, 0.0
+        median = latencies[len(latencies) // 2] if latencies else 0.0
+        return total, median, sum(1 for s in self._stat.values() if s[0] < 0.5) / total
+
     def next(self) -> str:
-        """Round-robin over proxies that are not cooling down."""
+        """Better of two random available proxies; plain round-robin if scoring is off or the pool is small."""
         now = time.monotonic()
         n = len(self._proxies)
+        if self._scoring and n > 2:
+            first = second = None
+            for _ in range(8):  # a few draws are enough unless most of the pool is cooling down
+                proxy = self._proxies[random.randrange(n)]
+                if self._banned_until.get(proxy, 0.0) > now:
+                    continue
+                if first is None:
+                    first = proxy
+                elif proxy != first:
+                    second = proxy
+                    break
+            if first is not None:
+                if second is None:
+                    return first
+                return first if self._score(first) >= self._score(second) else second
         for _ in range(n):
             proxy = self._proxies[self._idx % n]
             self._idx += 1
@@ -147,6 +216,7 @@ class ProxyPool:
 
     def ban(self, proxy: str, seconds: float | None = None) -> None:
         self._banned_until[proxy] = time.monotonic() + (seconds if seconds is not None else self._cooldown)
+        self._record(proxy, False)
 
     def available(self) -> int:
         now = time.monotonic()
@@ -156,5 +226,6 @@ class ProxyPool:
     # about the next one; the autotune must not back off because of it.
     rotating = False
 
-    def ok(self, proxy: str) -> None:
-        """A request through `proxy` returned a good page (used by pools that track health)."""
+    def ok(self, proxy: str, latency: float | None = None) -> None:
+        """A request through `proxy` returned a good page after `latency` seconds."""
+        self._record(proxy, True, latency)

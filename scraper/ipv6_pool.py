@@ -37,7 +37,7 @@ class Ipv6Pool:
     def ban(self, proxy: str, seconds: float | None = None) -> None:
         """Nothing to ban: the next request simply uses another address."""
 
-    def ok(self, proxy: str) -> None:
+    def ok(self, proxy: str, latency: float | None = None) -> None:
         pass
 
     def available(self) -> int:

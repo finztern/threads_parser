@@ -79,7 +79,7 @@ class TorPool:
             self._banned_until[endpoint] = time.monotonic() + _BAN_SECONDS
             LOGGER.warning("tor instance %s failed %d requests in a row, pausing it %.0fs", endpoint, streak, _BAN_SECONDS)
 
-    def ok(self, proxy: str) -> None:
+    def ok(self, proxy: str, latency: float | None = None) -> None:
         self._streak[self._endpoint(proxy)] = 0
 
     def available(self) -> int:

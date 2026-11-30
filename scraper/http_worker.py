@@ -30,6 +30,7 @@ from scraper.tor_pool import TorPool
 from scraper.vpn import VpnPool, load_nodes, make_vpn_probe, make_vpn_url_check_poster
 from scraper.state import SeenCache, TokenBucket
 from scraper.pipeline import configure_url_check, set_url_check_poster
+from scraper.url_check_nodes import UrlCheckNodes, endpoint_is_local, resolve_url_check_mode
 from scraper.worker import AGE_LABELS, dispatch_posts
 
 
@@ -138,6 +139,10 @@ async def http_runner(
         concurrency=int(cfg.get("http_concurrency", 30)),
         static_timeout=float(cfg.get("static_timeout_seconds", 12)),
     )
+    user_ids_path = _resolve(cfg.get("user_ids_file", "data/user_ids.json"))
+    loaded_ids = client.load_user_ids(user_ids_path)
+    if loaded_ids:
+        LOGGER.info("user ids: %d loaded from %s (the GraphQL Replies tab needs them)", loaded_ids, user_ids_path)
     tracker = ReplyTracker()
 
     owner = make_owner(os.getenv("PARSER_SHARD", ""))
@@ -198,10 +203,39 @@ async def http_runner(
     # url-check: VPN nodes from vpn_nodes.txt (fastest healthy one, automatic replacement) when the file
     # has nodes; otherwise through the proxy pool (fresh proxy + connection per request).
     # url_check_direct (default on): the url-check API is called straight from this host (no VPN, no proxy).
-    vpn = None if cfg.get("url_check_direct", True) else await _start_vpn(cfg)
-    if cfg.get("url_check_direct", True):
-        LOGGER.info("url-check: direct from this host (url_check_direct: false switches to VPN nodes / proxy pool)")
+    # url_check_mode (read at start): host = straight from this machine, vpn = through the fastest VPN nodes of the
+    # subscription (they keep parsing too), legacy = vpn_nodes.txt / the whole proxy pool (old url_check_direct: false).
+    url_mode = resolve_url_check_mode(cfg)
+    url_nodes: UrlCheckNodes | None = None
+    if url_mode == "vpn":
+        if endpoint_is_local(cfg.get("url_check_endpoint", "")):
+            LOGGER.warning(
+                "url_check_mode: vpn, but url_check_endpoint is on this host/LAN, which VPN nodes cannot reach: "
+                "url-check goes direct from this host"
+            )
+            url_mode = "host"
+        elif not (cfg.get("vpn_sources") or os.getenv("VPN_SOURCES_EXTRA", "").strip()) or not isinstance(pool, MixedPool):
+            LOGGER.warning("url_check_mode: vpn needs a VPN subscription (VPN_SOURCES_EXTRA / vpn_sources): url-check goes direct from this host")
+            url_mode = "host"
+        else:
+            url_nodes = UrlCheckNodes(
+                cfg["url_check_endpoint"],
+                nodes=int(cfg.get("url_check_vpn_nodes", 10)),
+                timeout=float(cfg.get("url_check_timeout_seconds", 10)),
+                fallback_host=bool(cfg.get("url_check_vpn_fallback_host", True)),
+                cooldown_seconds=float(cfg.get("url_check_vpn_cooldown_seconds", 60)),
+            )
+            set_url_check_poster(url_nodes.poster())
+            LOGGER.info(
+                "url-check: through the %d fastest VPN nodes once the subscription is harvested (%s meanwhile)",
+                url_nodes._want, "this host" if url_nodes._fallback_host else "nothing is sent",  # noqa: SLF001
+            )
+    vpn = None if url_mode != "legacy" else await _start_vpn(cfg)
+    if url_mode == "host":
+        LOGGER.info("url-check: direct from this host (url_check_mode: vpn routes it through the fastest VPN nodes)")
         set_url_check_poster(None)
+    elif url_mode == "vpn":
+        pass  # poster already set above
     elif vpn is not None:
         set_url_check_poster(make_vpn_url_check_poster(vpn))
     else:
@@ -212,7 +246,7 @@ async def http_runner(
     tune: dict = {"conc": None, "cfg_conc": None, "prev_conc": None, "prev_rps": 0.0, "hold": 0}
     lag_task = asyncio.create_task(_lag_monitor(loop_lag))
     harvest_task = asyncio.create_task(_harvest_loop(pool, config_store, stop_event)) if isinstance(pool, MixedPool) else None
-    vpn_task = asyncio.create_task(_vpn_loop(pool, config_store, stop_event)) if isinstance(pool, MixedPool) else None
+    vpn_task = asyncio.create_task(_vpn_loop(pool, config_store, stop_event, url_nodes)) if isinstance(pool, MixedPool) else None
     profile_task = None
     if float(os.getenv("PROFILE_SECONDS", "0") or 0) > 0:
         from scraper.profiling import profile_main_thread
@@ -308,6 +342,9 @@ async def http_runner(
                 client.set_concurrency(concurrency)
                 if isinstance(pool, MixedPool):
                     pool.set_share(float(cfg.get("static_proxy_share", 0.0)))  # hot-reloaded from config.yaml
+                if hasattr(pool, "set_scoring"):
+                    pool.set_scoring(bool(cfg.get("proxy_scoring", True)))  # hot-reloaded: false = plain round-robin
+                    pool.set_adaptive_timeout(bool(cfg.get("proxy_adaptive_timeout", False)))
                 client.set_session_reuse(
                     bool(cfg.get("reuse_sessions", True)),
                     int(cfg.get("session_max_uses", 300)),
@@ -364,6 +401,7 @@ async def http_runner(
                             # The user's own replies (Replies tab): by far the best new-per-request source.
                             if tab_on and label in ("ok", ""):
                                 client._tab_gql = bool(cfg.get("graphql_tabs", False))
+                                client._tab_skip_seconds = float(cfg.get("graphql_tab_skip_hours", 6)) * 3600.0
                                 client._tab_first = int(cfg.get("graphql_tab_first", 5))
                                 try:
                                     tab_label, tab_posts = await client.fetch_user_replies(username)
@@ -539,9 +577,10 @@ async def http_runner(
                     await job_done.wait()
                 if hot is not None:
                     hot.expire()
-                    hot.save()
+                    await hot.save_async()  # snapshot in slices + a writer thread: no multi-second loop stalls
                 if discovery_on:
-                    registry.save()
+                    await registry.save_async()
+                await client.save_user_ids(user_ids_path)
 
                 delta = {k: client.stats[k] - stats_before[k] for k in client.stats}
                 rs = registry.stats()
@@ -594,6 +633,13 @@ async def http_runner(
                     totals["sent"] / max(time.monotonic() - cycle_start, 0.001),
                     delta.get("requests", 0) / max(time.monotonic() - cycle_start, 0.001),
                 )
+                if hasattr(pool, "quality_summary"):
+                    scored, median_latency, weak = pool.quality_summary()
+                    if scored:
+                        LOGGER.info(
+                            "proxy quality: scored=%d median_latency=%.1fs weak(success<50%%)=%.0f%%",
+                            scored, median_latency, weak * 100,
+                        )
                 LOGGER.info(
                     "replies tab: pages=%d (ok=%d empty=%d failed=%d walled=%d) fresh=%d new=%d = %.2f new/page",
                     totals["tab_pages"],
@@ -713,11 +759,15 @@ async def http_runner(
                     )
                 if delta.get("gql_tab_ok") or delta.get("gql_tab_fallback"):
                     LOGGER.info(
-                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet or rejected), known userIDs=%d",
+                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d), known userIDs=%d, hidden e.g. %s",
                         delta.get("gql_tab_ok", 0),
                         delta.get("gql_tab_fallback", 0),
+                        delta.get("gql_tab_no_user", 0),
+                        delta.get("gql_tab_skipped", 0),
                         len(client._user_ids),
+                        ", ".join("@" + u for u in client._hidden_examples) or "-",
                     )
+                    client._hidden_examples.clear()
                 if delta.get("pages_gql") or delta.get("gql_boot") or delta.get("gql_fallback"):
                     LOGGER.info(
                         "graphql replies: pages=%d x %.0f KB, comments=%d, bootstrap=%d (%.0f KB each), rejected=%d, bad_answer=%d, fallback_to_page=%d",
@@ -762,6 +812,7 @@ async def http_runner(
             if vpn is not None:
                 await vpn.close()
             client.close()
+            client.save_user_ids_sync(user_ids_path)
             if discovery_on:
                 registry.save(force=True)
             if hot is not None:
@@ -834,7 +885,9 @@ async def _harvest_loop(pool: MixedPool, config_store: ConfigStore, stop_event: 
         await _sleep(stop_event, max(5.0, float(cfg.get("proxy_refresh_minutes", 30))) * 60)
 
 
-async def _vpn_loop(pool: MixedPool, config_store: ConfigStore, stop_event: asyncio.Event) -> None:
+async def _vpn_loop(
+    pool: MixedPool, config_store: ConfigStore, stop_event: asyncio.Event, url_nodes: UrlCheckNodes | None = None
+) -> None:
     """Free vless nodes: refresh the list every `vpn_refresh_minutes`; each refresh uses its own port range so the
     old Xray keeps serving until the new list is in the pool."""
     from scraper.vpn_harvest import harvest_nodes, stop_xray, xray_tail
@@ -855,6 +908,13 @@ async def _vpn_loop(pool: MixedPool, config_store: ConfigStore, stop_event: asyn
                     proxies, proc = [], None
                 if proxies:
                     pool.update_static(proxies, part="vpn")
+                    if url_nodes is not None:
+                        try:  # the harvest lists the nodes fastest first; probe the best few with the real url-check call
+                            await url_nodes.refresh(proxies)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            LOGGER.exception("url-check node selection failed")
                     previous, current = current, proc
                     flip += 1
                     stop_xray(previous)

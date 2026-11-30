@@ -21,6 +21,8 @@ class MixedPool:
         self._parts: dict[str, list[str]] = {"proxies": list(static._proxies)} if static else {}  # noqa: SLF001
         self._static_set: set[str] = set(static._proxies) if static else set()  # noqa: SLF001 - same package
         self._share = min(1.0, max(0.0, static_share))
+        self._scoring = True
+        self._adaptive_timeout = False
 
     def __len__(self) -> int:
         return (len(self._tor) if self._tor else 0) + (len(self._static) if self._static else 0)
@@ -38,6 +40,13 @@ class MixedPool:
                 until = self._static._banned_until.get(proxy)  # noqa: SLF001
                 if until:
                     fresh._banned_until[proxy] = until  # noqa: SLF001
+        if self._static:
+            for proxy in fresh._proxies:  # noqa: SLF001
+                stat = self._static._stat.get(proxy)  # noqa: SLF001 - keep the quality history of proxies that stay
+                if stat is not None:
+                    fresh._stat[proxy] = stat  # noqa: SLF001
+        fresh.set_scoring(self._scoring)
+        fresh.set_adaptive_timeout(self._adaptive_timeout)
         self._static, self._static_set = fresh, set(fresh._proxies)  # noqa: SLF001
 
     def set_share(self, share: float) -> None:
@@ -78,8 +87,28 @@ class MixedPool:
             seconds = max(180.0, seconds if seconds is not None else self._cooldown)
         self._owner(proxy).ban(proxy, seconds)
 
-    def ok(self, proxy: str) -> None:
-        self._owner(proxy).ok(proxy)
+    def ok(self, proxy: str, latency: float | None = None) -> None:
+        self._owner(proxy).ok(proxy, latency)
+
+    def set_scoring(self, enabled: bool) -> None:
+        """Quality-based choice among the static proxies (config proxy_scoring)."""
+        self._scoring = bool(enabled)
+        if self._static:
+            self._static.set_scoring(enabled)
+
+    def set_adaptive_timeout(self, enabled: bool) -> None:
+        self._adaptive_timeout = bool(enabled)
+        if self._static:
+            self._static.set_adaptive_timeout(enabled)
+
+    def timeout_for(self, proxy: str, cap: float) -> float:
+        """Adaptive request timeout of a static proxy; Tor exits keep the configured one."""
+        if proxy in self._static_set and self._static:
+            return self._static.timeout_for(proxy, cap)
+        return cap
+
+    def quality_summary(self) -> tuple[int, float, float]:
+        return self._static.quality_summary() if self._static else (0, 0.0, 0.0)
 
     def static_counts(self) -> tuple[int, int]:
         """(available, total) free proxies."""
