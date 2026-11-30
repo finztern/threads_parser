@@ -304,3 +304,16 @@ Exorde не узнаёт об отправленном в мок, и url-check �
   (~0.5 с каждый). Теперь снимок строится кусками по 5000 с передачей управления, файл пишется в отдельном потоке.
 - **Рекомендация для дома** (читается при старте, лежит в вашем `config.home.yaml`): `proxy_error_cooldown_seconds: 180`. Ошибка
   соединения отправляла ноду в отдых на 600 с: при ~10 ошибках за цикл это держало до четверти нод вне пула.
+
+## Новая версия во втором контейнере, не останавливая работающий (`scripts/side_by_side.sh`)
+
+Из папки работающего парсера (она не изменяется, контейнер не останавливается):
+```bash
+git fetch origin proxy-quality-scoring
+git show origin/proxy-quality-scoring:scripts/side_by_side.sh > /tmp/side_by_side.sh
+bash /tmp/side_by_side.sh
+```
+Скрипт делает рядом `../threads_parser_new` (git worktree), копирует `.env`, `targets.txt`, `proxies.txt`, `vpn/`, ваши изменённые
+`config*.yaml` и снимок `./data`, ставит новой копии `max_requests_per_second: 20` (`RPS=`) и `proxy_error_cooldown_seconds: 180`,
+и запускает её отдельным проектом compose. Имена контейнеров, `./data` и `./debug` не пересекаются, порты sing-box выдаёт ОС.
+Переменные: `BRANCH`, `NAME`, `RPS`, `PARSER_CPUS` (1.0), `COPY_STATE=0`, `DRY_RUN=1`.
