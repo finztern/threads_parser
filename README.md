@@ -317,3 +317,14 @@ bash /tmp/side_by_side.sh
 `config*.yaml` и снимок `./data`, ставит новой копии `max_requests_per_second: 20` (`RPS=`) и `proxy_error_cooldown_seconds: 180`,
 и запускает её отдельным проектом compose. Имена контейнеров, `./data` и `./debug` не пересекаются, порты sing-box выдаёт ОС.
 Переменные: `BRANCH`, `NAME`, `RPS`, `PARSER_CPUS` (1.0), `COPY_STATE=0`, `DRY_RUN=1`.
+
+## Всё одной командой с отчётом (`scripts/run_and_report.sh`)
+
+Из корня проекта (старый контейнер не трогается):
+```bash
+git fetch origin proxy-quality-scoring
+git show origin/proxy-quality-scoring:scripts/run_and_report.sh | bash -s            # запуск + 25 мин + отчёт
+```
+Режимы: `bash -s start` (только запуск), `bash -s report` (только отчёт), переменные `WAIT_MIN`, `RPS`, `PARSER_CPUS`, `LOG_LINES`.
+Отчёт по обоим контейнерам (CPU/память, процессы, ключевые строки лога, повторяющиеся предупреждения, конфиг без секретов)
+печатается и сохраняется в `../threads_parser_new_report.txt`; ссылка подписки, ссылки на ноды и длинные токены вырезаются.

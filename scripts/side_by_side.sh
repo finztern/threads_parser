@@ -97,7 +97,7 @@ CMD=(docker compose -p "$NAME" -f docker-compose.yml -f docker-compose.home.yml 
 if [ "$DRY_RUN" = "1" ]; then
   echo "DRY_RUN: cd $DEST && PARSER_CPUS=$CPUS ${CMD[*]}"
 else
-  ( cd "$DEST" && PARSER_CPUS="$CPUS" "${CMD[@]}" )
+  ( cd "$DEST" && PARSER_CPUS="$CPUS" "${CMD[@]}" </dev/null )
 fi
 
 cat <<EOF

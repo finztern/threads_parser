@@ -38,7 +38,7 @@ start_new() {
   git -C "$SRC" fetch -q origin "$BRANCH" || die "git fetch failed"
   local tmp; tmp="$(mktemp)"
   git -C "$SRC" show "origin/$BRANCH:scripts/side_by_side.sh" > "$tmp" || die "scripts/side_by_side.sh is not in origin/$BRANCH"
-  ( cd "$SRC" && bash "$tmp" ) || die "starting the second container failed (see above)"
+  ( cd "$SRC" && bash "$tmp" </dev/null ) || die  # </dev/null: when this script itself comes from a pipe, no child may eat it "starting the second container failed (see above)"
   rm -f "$tmp"
 }
 
