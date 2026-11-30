@@ -43,19 +43,29 @@ start_new() {
 }
 
 latest_cycle() {  # one-line status of the newest "http cycle" of a container
-  docker logs --since 15m "$1" 2>&1 | grep -E 'http cycle' | tail -1 | sed -E 's/.*\| ([0-9]+s \([^)]*\))$/\1/' | cut -c1-100
+  docker logs --since 15m "$1" 2>&1 | grep -E 'http cycle' | tail -1 | sed -E 's/.*\| ([0-9]+s \([^)]*\))$/\1/' | cut -c1-100 || true
+}
+
+status_line() {  # three different states: not running / running but no cycle finished yet / the newest cycle
+  local id line
+  id="$(container_of com.docker.compose.project "$NAME")"
+  if [ -z "$id" ]; then
+    echo "container is NOT running: docker compose -p $NAME logs --tail 50 parser (in $DEST)"
+    return 0
+  fi
+  line="$(latest_cycle "$id")"
+  echo "${line:-running, no cycle finished yet (the first one takes several minutes: the subscription nodes are tested first)}"
 }
 
 wait_phase() {
   [ "$WAIT_MIN" -gt 0 ] || return 0
   [ "$DRY_RUN" = "1" ] && { echo "DRY_RUN: would wait $WAIT_MIN minutes"; return 0; }
   echo; echo "== waiting $WAIT_MIN minutes (Ctrl-C is fine, run 'report' later); status every 5 minutes"
-  local new i
+  local i
   for ((i = 1; i <= WAIT_MIN; i++)); do
     sleep 60
     if ((i % 5 == 0)); then
-      new="$(container_of com.docker.compose.project "$NAME")"
-      printf '[%2d/%d min] new: %s\n' "$i" "$WAIT_MIN" "$( [ -n "$new" ] && latest_cycle "$new" || echo 'container not running')"
+      printf '[%2d/%d min] new: %s\n' "$i" "$WAIT_MIN" "$(status_line)"
     fi
   done
 }
