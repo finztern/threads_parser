@@ -5,7 +5,7 @@
 #   git fetch origin proxy-quality-scoring
 #   git show origin/proxy-quality-scoring:scripts/probe_tab.sh | bash -s [@user ...]
 # Without names it takes the "hidden e.g. @..." names from the log of the second container (last 72 h) plus 4 random users
-# of user_ids.json as a control. Settings: BRANCH, NAME (default threads_parser_new), NODES (default 4; 0 = straight from
+# of user_ids.json as a control. Settings: BRANCH, NAME (default threads_parser_new), NODES (default 8; 0 = straight from
 # this machine), LOG_WINDOW (default 72h), PROBE_IN=old (run in the old container of this directory: it has no user_ids.json,
 # so the userID of each name is fetched from its HTML page through the nodes, and the names must be given).
 set -uo pipefail
@@ -59,4 +59,4 @@ for f in "$DEST/data/user_ids.json" "$SRC/data/user_ids.json"; do
 done
 [ "${IDS_ARG[1]}" = "/nonexistent" ] && echo "no user_ids.json found: userIDs will be taken from the HTML Replies page through the nodes (slower)"
 
-docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-4}" "${IDS_ARG[@]}" "${USERS[@]}" </dev/null
+docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-8}" "${IDS_ARG[@]}" "${USERS[@]}" </dev/null

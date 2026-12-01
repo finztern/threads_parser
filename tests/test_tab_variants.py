@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -120,14 +121,15 @@ class Probe(unittest.TestCase):
 
         rows = asyncio.run(probe_tab.probe(["ghost", "fine", "broken", "noid"], first=5, pause=0, client=FakeClient()))
         by = {r["user"]: r for r in rows}
-        self.assertEqual(by["@ghost"]["ours"], "hidden")
-        self.assertEqual(by["@ghost"]["doc"], "ok(4)")
-        self.assertEqual(by["@fine"]["ours"], "ok(4)")
-        self.assertEqual(by["@broken"]["full"], "failed")
+        self.assertEqual(by["@ghost"]["ours"], "hidden2")  # two trials per variant
+        self.assertEqual(by["@ghost"]["doc"], "ok2")
+        self.assertEqual(by["@fine"]["ours"], "ok2")
+        self.assertEqual(by["@broken"]["full"], "fail2")
         self.assertEqual(by["@noid"]["ours"], "no-id")
         text = probe_tab.render(rows)
-        self.assertIn("hidden with 'ours': 1", text)
+        self.assertIn("hidden with 'ours' (and never ok): 1", text)
         self.assertIn("'doc' returned replies for 1 of those 1", text)
+        self.assertIn("totals over all queries", text)
 
 
 class ProbeHelpers(unittest.TestCase):
@@ -188,7 +190,7 @@ class ProbeHelpers(unittest.TestCase):
         rows = asyncio.run(probe_tab.probe(["Known", "unknown"], pause=0, client=client, ids={"known": "9"}))
         self.assertEqual(client.html_calls, ["unknown"])  # the known one never needed the 1 MB page
         self.assertEqual(rows[0]["id_from"], "id from file")
-        self.assertEqual(rows[0]["ours"], "failed")
+        self.assertEqual(rows[0]["ours"], "fail2")
         self.assertEqual(rows[1]["ours"], "no-id")
         text = probe_tab.render(rows, client)
         self.assertIn("why requests failed", text)
