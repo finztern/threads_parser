@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 from collections import Counter
+from pathlib import Path
 from urllib.parse import parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -127,6 +128,71 @@ class Probe(unittest.TestCase):
         text = probe_tab.render(rows)
         self.assertIn("hidden with 'ours': 1", text)
         self.assertIn("'doc' returned replies for 1 of those 1", text)
+
+
+class ProbeHelpers(unittest.TestCase):
+    TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:C350 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0 100 0 0 10 0\n"
+        "   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99999 1 0 100 0 0 10 0\n"
+        "   2: 0100007F:C351 0100007F:9999 01 00000000:00000000 00:00000000 00000000     0        0 12346 1 0 100 0 0 10 0\n"
+        "   3: 0100007F:C352 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555 1 0 100 0 0 10 0\n"
+    )
+
+    def test_listeners_of_our_sockets_only(self):
+        import probe_tab
+
+        # 0xC350 = 50000: loopback + LISTEN + ours. Not 22 (all interfaces), not 50001 (established), not 50002 (not ours).
+        self.assertEqual(probe_tab.parse_listeners(self.TCP, {"12345", "12346", "99999"}), [50000])
+        self.assertEqual(probe_tab.parse_listeners(self.TCP, set()), [])
+        self.assertEqual(probe_tab.parse_listeners("garbage", {"1"}), [])
+
+    def test_load_ids_is_tolerant(self):
+        import tempfile
+
+        import probe_tab
+
+        folder = tempfile.mkdtemp()
+        good = os.path.join(folder, "ids.json")
+        Path(good).write_text('{"alice": "1", "bob": 2}')
+        self.assertEqual(probe_tab.load_ids(good), {"alice": "1", "bob": "2"})
+        self.assertEqual(probe_tab.load_ids(os.path.join(folder, "missing.json")), {})
+        bad = os.path.join(folder, "bad.json")
+        Path(bad).write_text("[1, 2")
+        self.assertEqual(probe_tab.load_ids(bad), {})
+
+    def test_ids_from_file_skip_the_html_page_and_failures_are_explained(self):
+        import probe_tab
+
+        class Client:
+            def __init__(self):
+                self._tab_gql = True
+                self._tab_first = 5
+                self._user_ids = {}
+                self.stats = Counter()
+                self.status_kinds = Counter({"login_tab": 3})
+                self.error_kinds = Counter({"Failed to perform, curl: (N) .": 2})
+                self.html_calls = []
+
+            def set_tab_variant(self, v):
+                pass
+
+            async def fetch_user_replies(self, name):
+                self.html_calls.append(name)
+                return "failed", []
+
+            async def fetch_user_replies_gql(self, name):
+                return "failed", []
+
+        client = Client()
+        rows = asyncio.run(probe_tab.probe(["Known", "unknown"], pause=0, client=client, ids={"known": "9"}))
+        self.assertEqual(client.html_calls, ["unknown"])  # the known one never needed the 1 MB page
+        self.assertEqual(rows[0]["id_from"], "id from file")
+        self.assertEqual(rows[0]["ours"], "failed")
+        self.assertEqual(rows[1]["ours"], "no-id")
+        text = probe_tab.render(rows, client)
+        self.assertIn("why requests failed", text)
+        self.assertIn("status login_tab: 3", text)
 
 
 class AutotuneThresholds(unittest.TestCase):
