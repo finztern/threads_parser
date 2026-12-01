@@ -23,6 +23,7 @@ class MixedPool:
         self._share = min(1.0, max(0.0, static_share))
         self._scoring = True
         self._adaptive_timeout = False
+        self._max_factor = 1
 
     def __len__(self) -> int:
         return (len(self._tor) if self._tor else 0) + (len(self._static) if self._static else 0)
@@ -45,8 +46,12 @@ class MixedPool:
                 stat = self._static._stat.get(proxy)  # noqa: SLF001 - keep the quality history of proxies that stay
                 if stat is not None:
                     fresh._stat[proxy] = stat  # noqa: SLF001
+                streak = self._static._streak.get(proxy)  # noqa: SLF001
+                if streak:
+                    fresh._streak[proxy] = streak  # noqa: SLF001
         fresh.set_scoring(self._scoring)
         fresh.set_adaptive_timeout(self._adaptive_timeout)
+        fresh.set_cooldown_backoff(self._max_factor)
         self._static, self._static_set = fresh, set(fresh._proxies)  # noqa: SLF001
 
     def set_share(self, share: float) -> None:
@@ -95,6 +100,11 @@ class MixedPool:
         self._scoring = bool(enabled)
         if self._static:
             self._static.set_scoring(enabled)
+
+    def set_cooldown_backoff(self, max_factor: int) -> None:
+        self._max_factor = max(1, int(max_factor))
+        if self._static:
+            self._static.set_cooldown_backoff(max_factor)
 
     def set_adaptive_timeout(self, enabled: bool) -> None:
         self._adaptive_timeout = bool(enabled)

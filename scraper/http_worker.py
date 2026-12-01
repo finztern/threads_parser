@@ -345,6 +345,7 @@ async def http_runner(
                 if hasattr(pool, "set_scoring"):
                     pool.set_scoring(bool(cfg.get("proxy_scoring", True)))  # hot-reloaded: false = plain round-robin
                     pool.set_adaptive_timeout(bool(cfg.get("proxy_adaptive_timeout", False)))
+                    pool.set_cooldown_backoff(int(cfg.get("proxy_cooldown_max_factor", 4)))
                 client.set_session_reuse(
                     bool(cfg.get("reuse_sessions", True)),
                     int(cfg.get("session_max_uses", 300)),
@@ -402,6 +403,7 @@ async def http_runner(
                             if tab_on and label in ("ok", ""):
                                 client._tab_gql = bool(cfg.get("graphql_tabs", False))
                                 client._tab_skip_seconds = float(cfg.get("graphql_tab_skip_hours", 6)) * 3600.0
+                                client.set_tab_variant(str(cfg.get("graphql_tab_variant", "ours")))
                                 client._tab_first = int(cfg.get("graphql_tab_first", 5))
                                 try:
                                     tab_label, tab_posts = await client.fetch_user_replies(username)
@@ -729,6 +731,10 @@ async def http_runner(
                         rps=delta.get("requests", 0) / cycle_seconds,
                         block_ratio=0.0 if pool.rotating else delta.get("blocked", 0) / max(delta.get("requests", 0), 1),
                         ok_ratio=pool.health() if hasattr(pool, "health") else pool.available() / max(len(pool), 1),
+                        ok_backoff=float(cfg.get("autotune_ok_backoff", 0.80)),
+                        ok_raise=float(cfg.get("autotune_ok_raise", 0.92)),
+                        block_backoff=float(cfg.get("autotune_block_backoff", 0.03)),
+                        block_raise=float(cfg.get("autotune_block_raise", 0.01)),
                     )
                     if message:
                         LOGGER.info("autotune: %s", message)
@@ -841,15 +847,27 @@ async def _start_vpn(cfg: dict) -> VpnPool | None:
     return vpn
 
 
-def _autotune(tune: dict, lo: int, hi: int, rps: float, block_ratio: float, ok_ratio: float) -> str | None:
+def _autotune(
+    tune: dict,
+    lo: int,
+    hi: int,
+    rps: float,
+    block_ratio: float,
+    ok_ratio: float,
+    ok_backoff: float = 0.80,
+    ok_raise: float = 0.92,
+    block_backoff: float = 0.03,
+    block_raise: float = 0.01,
+) -> str | None:
     """Hill-climb the request concurrency once per cycle. Mutates `tune`, returns a log message or None.
 
-    - proxies getting banned (many blocks / few healthy proxies) -> back off hard
+    - proxies getting banned (many blocks / few healthy proxies) -> back off hard. The thresholds are configurable
+      (autotune_*): with a handful of your own nodes a fifth of them resting after errors is normal, not a sick pool.
     - a raise that did not add >=5% req/s -> we hit a ceiling (CPU, link, provider): go back, hold
     - healthy and not at the ceiling -> try +15%
     """
     conc = tune["conc"]
-    if block_ratio > 0.03 or ok_ratio < 0.80:
+    if block_ratio > block_backoff or ok_ratio < ok_backoff:
         tune.update(conc=max(lo, int(conc * 0.7)), prev_conc=None, hold=6)
         return f"backing off ({conc} -> {tune['conc']}): blocked={block_ratio:.1%} proxies_ok={ok_ratio:.0%}"
     if tune["prev_conc"] is not None:
@@ -861,7 +879,7 @@ def _autotune(tune: dict, lo: int, hi: int, rps: float, block_ratio: float, ok_r
     if tune["hold"] > 0:
         tune["hold"] -= 1
         return None
-    if block_ratio < 0.01 and ok_ratio > 0.92 and conc < hi:
+    if block_ratio < block_raise and ok_ratio > ok_raise and conc < hi:
         tune.update(prev_conc=conc, prev_rps=rps, conc=min(hi, int(conc * 1.15) + 1))
         return f"raising {conc} -> {tune['conc']} (blocked={block_ratio:.1%} proxies_ok={ok_ratio:.0%}, {rps:.0f} req/s)"
     return None

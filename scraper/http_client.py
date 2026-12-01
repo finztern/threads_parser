@@ -143,6 +143,7 @@ class ThreadsHttpClient:
         # Users the anonymous GraphQL tab query answered "cannot see user" for: username -> skip until (monotonic).
         self._gql_tab_skip: dict[str, float] = {}
         self._tab_skip_seconds = 6 * 3600.0
+        self._tab_variant = "ours"  # Replies-tab query variant, see threads_graphql.TAB_VARIANTS
         self._hidden_examples: list[str] = []  # a few usernames per cycle, for the log (to open them in a browser)
         self._tab_gql = False  # Replies tab through GraphQL (set by the worker from config graphql_tabs)
         self._tab_first = 5
@@ -491,7 +492,7 @@ class ThreadsHttpClient:
         first = self._tab_first
 
         def make(lsd: str) -> tuple[str, str, dict[str, str]]:
-            data, headers = build_tab_request(lsd, page_url, user_id, first)
+            data, headers = build_tab_request(lsd, page_url, user_id, first, self._tab_variant)
             return TAB_URL, data, headers
 
         label, posts, _cursor, _more = await self._gql_run(make, parse_graphql_tab, username, tab=True)
@@ -521,6 +522,12 @@ class ThreadsHttpClient:
             self.stats["search_ok"] += 1
             self.stats["search_posts"] += len(posts)
         return label, posts
+
+    def set_tab_variant(self, variant: str) -> None:
+        """Switch the Replies-tab query variant. Users remembered as hidden under the old one get another chance."""
+        if variant != self._tab_variant:
+            self._tab_variant = variant
+            self._gql_tab_skip.clear()
 
     def learn_user_ids(self, posts: list[RawThreadsPost]) -> None:
         """Remember username -> numeric id from parsed pages (the GraphQL tab query needs the id)."""

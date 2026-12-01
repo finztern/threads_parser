@@ -21,3 +21,7 @@ services:
       - ./debug:/app/debug
       - ./data:/app/data
     cpus: ${PARSER_CPUS:-1.5}
+    # Weight when the host's CPUs are contended (default 256 = a quarter of a normal container: the parser then loses to everything
+    # else on the machine, the event loop stalls and requests time out). Raise it in .env (PARSER_CPU_SHARES=1024) only if the parser
+    # may take CPU from the other services of this host.
+    cpu_shares: ${PARSER_CPU_SHARES:-256}

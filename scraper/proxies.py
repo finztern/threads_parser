@@ -107,6 +107,8 @@ class ProxyPool:
         # Quality tracking (see next()/ok()/ban()): proxy -> [success EMA, latency EMA in seconds or None].
         self._stat: dict[str, list] = {}
         self._scoring = True
+        self._streak: dict[str, int] = {}  # consecutive bans without a success in between
+        self._max_factor = 1  # 1 = a ban always lasts the same; set_cooldown_backoff() raises it
         self._adaptive_timeout = False  # off until measured on real traffic: a too short timeout turns slow pages into bans
 
     def __len__(self) -> int:
@@ -147,6 +149,12 @@ class ProxyPool:
     def set_scoring(self, enabled: bool) -> None:
         """Hot-reloadable switch (config proxy_scoring). False = the old plain round-robin."""
         self._scoring = bool(enabled)
+
+    def set_cooldown_backoff(self, max_factor: int) -> None:
+        """A proxy that fails again right after its rest is rested 2x, 4x ... longer, up to `max_factor` x the base
+        cooldown, until it succeeds once. Chronically bad exits then waste fewer requests, and a short base cooldown
+        is safe. 1 = the old fixed cooldown (config proxy_cooldown_max_factor)."""
+        self._max_factor = max(1, int(max_factor))
 
     def set_adaptive_timeout(self, enabled: bool) -> None:
         """Hot-reloadable switch (config proxy_adaptive_timeout) for timeout_for()."""
@@ -215,7 +223,10 @@ class ProxyPool:
         return proxy
 
     def ban(self, proxy: str, seconds: float | None = None) -> None:
-        self._banned_until[proxy] = time.monotonic() + (seconds if seconds is not None else self._cooldown)
+        streak = self._streak.get(proxy, 0) + 1
+        self._streak[proxy] = streak
+        factor = min(2 ** (streak - 1), self._max_factor)
+        self._banned_until[proxy] = time.monotonic() + (seconds if seconds is not None else self._cooldown) * factor
         self._record(proxy, False)
 
     def available(self) -> int:
@@ -228,4 +239,5 @@ class ProxyPool:
 
     def ok(self, proxy: str, latency: float | None = None) -> None:
         """A request through `proxy` returned a good page after `latency` seconds."""
+        self._streak.pop(proxy, None)
         self._record(proxy, True, latency)

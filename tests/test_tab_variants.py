@@ -1,0 +1,206 @@
+"""Tests for the Replies-tab variants, the probe, autotune thresholds and the growing cooldown.
+Run: python3 -m unittest discover -s tests -v"""
+import asyncio
+import json
+import os
+import sys
+import unittest
+from collections import Counter
+from urllib.parse import parse_qs
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+
+from scraper import proxies as proxies_module  # noqa: E402
+from scraper.http_client import ThreadsHttpClient  # noqa: E402
+from scraper.http_worker import _autotune  # noqa: E402
+from scraper.mixed_pool import MixedPool  # noqa: E402
+from scraper.proxies import ProxyPool  # noqa: E402
+from scraper.threads_graphql import (  # noqa: E402
+    TAB_DOC_ID,
+    TAB_DOC_ID_BROWSER,
+    TAB_RELAY_FLAGS,
+    TAB_RELAY_FLAGS_BROWSER,
+    TAB_VARIANTS,
+    build_tab_request,
+)
+
+
+def request(variant):
+    body, headers = build_tab_request("LSDTOKEN123", "https://www.threads.com/@x/replies", "42", 5, variant)
+    form = {k: v[0] for k, v in parse_qs(body).items()}
+    return form, json.loads(form["variables"]), headers
+
+
+class Variants(unittest.TestCase):
+    def test_variants_are_cumulative(self):
+        ours, doc, flags, full = (request(v) for v in TAB_VARIANTS)
+        self.assertEqual(ours[0]["doc_id"], TAB_DOC_ID)
+        for form, _vars, _hdr in (doc, flags, full):
+            self.assertEqual(form["doc_id"], TAB_DOC_ID_BROWSER)
+        relay = lambda v: {k: x for k, x in v.items() if k.startswith("__relay_internal__")}  # noqa: E731
+        self.assertEqual(relay(ours[1]), TAB_RELAY_FLAGS)
+        self.assertEqual(relay(doc[1]), TAB_RELAY_FLAGS)
+        self.assertEqual(relay(flags[1]), TAB_RELAY_FLAGS_BROWSER)
+        self.assertEqual(relay(full[1]), TAB_RELAY_FLAGS_BROWSER)
+        self.assertGreater(len(TAB_RELAY_FLAGS_BROWSER), len(TAB_RELAY_FLAGS))
+        self.assertTrue(set(TAB_RELAY_FLAGS) <= set(TAB_RELAY_FLAGS_BROWSER))
+        self.assertNotIn("jazoest", flags[0])
+        self.assertNotIn("X-Root-Field-Name", flags[2])
+
+    def test_full_adds_the_web_client_fields(self):
+        form, variables, headers = request("full")
+        self.assertEqual(form["jazoest"], "2" + str(sum(ord(c) for c in "LSDTOKEN123")))
+        for key in ("__hs", "__rev", "__spin_r", "__spin_b", "__spin_t", "dpr", "__ccg"):
+            self.assertIn(key, form)
+        for key in ("X-Bloks-Version-Id", "X-Root-Field-Name", "X-Logged-Out-Threads-Migrated-Request"):
+            self.assertIn(key, headers)
+        self.assertEqual(variables["userID"], "42")
+        self.assertEqual(variables["first"], 5)
+        self.assertEqual(headers["X-FB-LSD"], "LSDTOKEN123")
+
+    def test_unknown_variant_means_ours(self):
+        self.assertEqual(request("nonsense")[0]["doc_id"], TAB_DOC_ID)
+
+    def test_client_uses_its_variant_and_forgets_hidden_users_on_change(self):
+        pool = MixedPool(None, ProxyPool([f"http://10.0.0.{i}:80" for i in range(5)]), 1.0)
+        client = ThreadsHttpClient(pool, timeout=20.0, attempts=3, parse_workers=None, static_timeout=12.0)
+        client._user_ids["bob"] = "5"
+        seen = []
+
+        async def fake_request(proxy, make, timeout):
+            _url, body, _headers = make("LSD")
+            seen.append(parse_qs(body)["doc_id"][0])
+            return b'{"data":{"mediaData":{"edges":[]}}}'
+
+        client._gql_request = fake_request
+
+        async def go():
+            await client.fetch_user_replies_gql("bob")
+            client._gql_tab_skip["bob"] = 10**12
+            client.set_tab_variant("ours")  # same variant: nothing changes
+            self.assertIn("bob", client._gql_tab_skip)
+            client.set_tab_variant("doc")
+            self.assertNotIn("bob", client._gql_tab_skip)
+            await client.fetch_user_replies_gql("bob")
+
+        asyncio.run(go())
+        self.assertEqual(seen, [TAB_DOC_ID, TAB_DOC_ID_BROWSER])
+        client.close()
+
+
+class Probe(unittest.TestCase):
+    def test_probe_table_and_summary(self):
+        import probe_tab
+
+        class FakeClient:
+            def __init__(self):
+                self._tab_gql = True
+                self._tab_first = 5
+                self._user_ids = {}
+                self.stats = Counter()
+                self.variant = "ours"
+
+            def set_tab_variant(self, v):
+                self.variant = v
+
+            async def fetch_user_replies(self, name):
+                if name != "noid":
+                    self._user_ids[name.lower()] = "1"
+                return "ok", [object()] * 7
+
+            async def fetch_user_replies_gql(self, name):
+                if name == "ghost" and self.variant == "ours":
+                    self.stats["gql_tab_no_user"] += 1
+                    return "failed", []
+                if name == "broken":
+                    return "failed", []
+                return "ok", [object()] * 4
+
+        rows = asyncio.run(probe_tab.probe(["ghost", "fine", "broken", "noid"], first=5, pause=0, client=FakeClient()))
+        by = {r["user"]: r for r in rows}
+        self.assertEqual(by["@ghost"]["ours"], "hidden")
+        self.assertEqual(by["@ghost"]["doc"], "ok(4)")
+        self.assertEqual(by["@fine"]["ours"], "ok(4)")
+        self.assertEqual(by["@broken"]["full"], "failed")
+        self.assertEqual(by["@noid"]["ours"], "no-id")
+        text = probe_tab.render(rows)
+        self.assertIn("hidden with 'ours': 1", text)
+        self.assertIn("'doc' returned replies for 1 of those 1", text)
+
+
+class AutotuneThresholds(unittest.TestCase):
+    def tune(self):
+        return {"conc": 20, "prev_conc": None, "prev_rps": 0.0, "hold": 0}
+
+    def test_defaults_keep_the_old_behaviour(self):
+        tune = self.tune()
+        self.assertIn("backing off", _autotune(tune, 20, 100, 20.0, block_ratio=0.0, ok_ratio=0.77))
+        self.assertIn("raising", _autotune(self.tune(), 20, 100, 20.0, block_ratio=0.0, ok_ratio=0.95))
+        self.assertIsNone(_autotune(self.tune(), 20, 100, 20.0, block_ratio=0.0, ok_ratio=0.85))  # between the two: hold
+
+    def test_configured_thresholds_let_a_pool_with_a_fifth_resting_grow(self):
+        tune = self.tune()
+        message = _autotune(tune, 20, 100, 20.0, block_ratio=0.0, ok_ratio=0.77, ok_backoff=0.6, ok_raise=0.7)
+        self.assertIn("raising", message)
+        self.assertGreater(tune["conc"], 20)
+
+    def test_block_thresholds(self):
+        self.assertIn("backing off", _autotune(self.tune(), 20, 100, 20.0, block_ratio=0.06, ok_ratio=0.95, block_backoff=0.05))
+        self.assertIsNone(_autotune(self.tune(), 20, 100, 20.0, block_ratio=0.04, ok_ratio=0.95, block_backoff=0.05, block_raise=0.02))
+
+
+class FakeClock:
+    now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class CooldownBackoff(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.real = proxies_module.time.monotonic
+        proxies_module.time.monotonic = self.clock
+
+    def tearDown(self):
+        proxies_module.time.monotonic = self.real
+
+    def rest(self, pool, proxy):
+        return pool._banned_until[proxy] - self.clock.now
+
+    def test_default_is_a_fixed_cooldown(self):
+        pool = ProxyPool(["http://a:1", "http://b:1", "http://c:1"], cooldown_seconds=100.0)
+        for _ in range(3):
+            pool.ban("http://a:1")
+            self.assertAlmostEqual(self.rest(pool, "http://a:1"), 100.0)
+
+    def test_repeat_offender_rests_longer_until_it_succeeds(self):
+        pool = ProxyPool(["http://a:1", "http://b:1", "http://c:1"], cooldown_seconds=100.0)
+        pool.set_cooldown_backoff(4)
+        rests = []
+        for _ in range(5):
+            pool.ban("http://a:1")
+            rests.append(self.rest(pool, "http://a:1"))
+        self.assertEqual(rests, [100.0, 200.0, 400.0, 400.0, 400.0])  # capped at 4x
+        pool.ok("http://a:1", 1.0)
+        pool.ban("http://a:1")
+        self.assertAlmostEqual(self.rest(pool, "http://a:1"), 100.0)  # a success starts over
+        pool.ban("http://b:1", 50.0)
+        self.assertAlmostEqual(self.rest(pool, "http://b:1"), 50.0)  # per proxy
+
+    def test_mixed_pool_passes_it_on_and_keeps_the_streak(self):
+        static = ProxyPool([f"http://p{i}:1" for i in range(6)], cooldown_seconds=100.0)
+        mixed = MixedPool(None, static, 1.0)
+        mixed.set_cooldown_backoff(8)
+        mixed.ban("http://p0:1", 60.0)  # static floor is 180 s
+        mixed.ban("http://p0:1", 60.0)
+        self.assertAlmostEqual(mixed._static._banned_until["http://p0:1"] - self.clock.now, 360.0)
+        mixed.update_static([f"http://p{i}:1" for i in range(6)])
+        self.assertEqual(mixed._static._streak.get("http://p0:1"), 2)
+        mixed.ban("http://p0:1", 60.0)
+        self.assertAlmostEqual(mixed._static._banned_until["http://p0:1"] - self.clock.now, 720.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

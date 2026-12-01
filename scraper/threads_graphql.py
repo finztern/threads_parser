@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -190,8 +191,100 @@ TAB_RELAY_FLAGS: dict[str, bool] = {
 }
 
 
-def build_tab_request(lsd: str, page_url: str, user_id: str, first: int) -> tuple[str, dict[str, str]]:
-    """(form body, headers) of one Replies-tab query. Logged out, only the first page exists (no pagination)."""
+
+
+# --- Replies-tab variants ------------------------------------------------------------------------------------------------
+# An anonymous Chrome capture of 2026-11-30 (@ciksenyumm_, the replies page) used another doc_id and a few more relay flags
+# than the capture of 2026-11-25 above. With the old ones the query answers "cannot see user" for roughly a quarter of the
+# users, and @ciksenyumm_ was one of them, yet the browser got that user's replies. Which difference matters is not known,
+# so the variants are cumulative (config graphql_tab_variant, scripts/probe_tab.sh compares them on real usernames):
+#   ours  - as before            doc   - the browser's doc_id, the rest as before
+#   flags - + the browser's relay flags (3 more, 2 with another value)
+#   full  - + the constant form fields and headers the web client sends (build stamps, root field name, jazoest)
+# Like the doc_id above these are stamps of one web release and go stale when Meta deploys.
+TAB_DOC_ID_BROWSER = "29112111448409373"
+TAB_RELAY_FLAGS_BROWSER: dict[str, bool] = {
+    "__relay_internal__pv__BarcelonaIsLoggedInrelayprovider": False,
+    "__relay_internal__pv__BarcelonaShouldFetchPostAuthorFullNamerelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasLocalPopularInLabelrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasLocalTrendLabelInFeedrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasDearAlgoConsumptionrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasMetaAiContentAttachmentsrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasMWRConsumptionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaMessagesHasLiveChatMessagingrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasEventBadgerelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasAMAConsumptionrelayprovider": True,
+    "__relay_internal__pv__BarcelonaMessagingHasMetaAIBotrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasMembersOnlyReplyConsumptionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaGenAIRepliesEnabledrelayprovider": False,
+    "__relay_internal__pv__BarcelonaQuotedPostParentCaptionEnabledrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasNativeIGVideosrelayprovider": False,
+    "__relay_internal__pv__BarcelonaIsSearchDiscoveryEnabledrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasCommunitiesrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasGameScoreSharerelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasInsightsMetricShareCardrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasMiddlemistConsumptionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasPublicViewCountCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasCommunityEmojiUpdateCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasCommunityEntityCardrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasCommunityIntroCardrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasCommunityChampionCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasCommunityFounderCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasScorecardCommunityrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasSportTeamAllegianceCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasStitchedAttachmentrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasNewspaperLinkStylerelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasMessagingrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasProfileUpdatePostrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasLiveChatHostlessUIrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasThreadsFriendsApplicationrelayprovider": True,
+    "__relay_internal__pv__BarcelonaOptionalCookiesEnabledrelayprovider": True,
+    "__relay_internal__pv__BarcelonaShouldFulfillLightboxQueryrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasUnseenRepliesrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasWebFaviconsrelayprovider": True,
+    "__relay_internal__pv__BarcelonaIsCrawlerrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasDearAlgoWebProductionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasCommunityTopContributorsrelayprovider": False,
+    "__relay_internal__pv__BarcelonaIsDesktoprelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasTopLevelSaveButtonrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasUFINotInterestedrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasCustomLikesConsumptionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasViewerRepliedrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasPrivateRepliesDeprecationrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasGhostPostEmojiActivationrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasGhostPostProductionrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasKeyboardShortcutsrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasSaveCountrelayprovider": False,
+    "__relay_internal__pv__BarcelonaHasNewsletterLinkPreviewrelayprovider": False,
+    "__relay_internal__pv__BarcelonaIsLoggedOutShareTestEnabledrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasAdditionalLikeCountrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasPodcastTranscriptConsumptionrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasPodcastV2Consumptionrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasPublicViewCountShareCardrelayprovider": True,
+    "__relay_internal__pv__BarcelonaHasScorecardReminderrelayprovider": False,
+    "__relay_internal__pv__BarcelonaShouldShowFediverseM075Featuresrelayprovider": False,
+    "__relay_internal__pv__BarcelonaIsInternalUserrelayprovider": False,
+}
+TAB_BROWSER_FORM = {
+    "__hs": "20787.HCSV2:barcelona_logged_out_pkg.2.1...0",
+    "dpr": "1",
+    "__ccg": "EXCELLENT",
+    "__rev": "1056540918",
+    "__spin_r": "1056540918",
+    "__spin_b": "trunk",
+}
+TAB_BROWSER_HEADERS = {
+    "X-Bloks-Version-Id": "c879256a176052393d623a59d49c533cfe09564f34a3415ca7ad096d6067a378",
+    "X-Root-Field-Name": "xdt_api__v1__text_feed__user_id__profile__replies__connection",
+    "X-Logged-Out-Threads-Migrated-Request": "true",
+}
+TAB_VARIANTS = ("ours", "doc", "flags", "full")
+def build_tab_request(lsd: str, page_url: str, user_id: str, first: int, variant: str = "ours") -> tuple[str, dict[str, str]]:
+    """(form body, headers) of one Replies-tab query. Logged out, only the first page exists (no pagination).
+    `variant`: see TAB_VARIANTS above; an unknown name means "ours"."""
+    if variant not in TAB_VARIANTS:
+        variant = "ours"
+    flags = TAB_RELAY_FLAGS if variant in ("ours", "doc") else TAB_RELAY_FLAGS_BROWSER
     variables = {
         "after": None,
         "allow_page_info_for_lox_user": False,
@@ -199,7 +292,7 @@ def build_tab_request(lsd: str, page_url: str, user_id: str, first: int) -> tupl
         "first": int(first),
         "last": None,
         "userID": str(user_id),
-        **TAB_RELAY_FLAGS,
+        **flags,
     }
     body = {
         "av": "0",
@@ -213,7 +306,7 @@ def build_tab_request(lsd: str, page_url: str, user_id: str, first: int) -> tupl
         "fb_api_req_friendly_name": TAB_QUERY_NAME,
         "variables": json.dumps(variables, separators=(",", ":")),
         "server_timestamps": "true",
-        "doc_id": TAB_DOC_ID,
+        "doc_id": TAB_DOC_ID if variant == "ours" else TAB_DOC_ID_BROWSER,
     }
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -227,6 +320,11 @@ def build_tab_request(lsd: str, page_url: str, user_id: str, first: int) -> tupl
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Dest": "empty",
     }
+    if variant == "full":
+        body.update(TAB_BROWSER_FORM)
+        body["__spin_t"] = str(int(time.time()))
+        body["jazoest"] = "2" + str(sum(ord(c) for c in lsd))  # the web client derives it from the token like this
+        headers.update(TAB_BROWSER_HEADERS)
     return urlencode(body), headers
 
 

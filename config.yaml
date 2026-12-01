@@ -183,3 +183,18 @@ graphql_tab_skip_hours: 6
 # username -> numeric id for the GraphQL tab query. Kept on disk, otherwise a restart sends every tab back to the
 # ~1 MB page until the ids are relearned (only ~3000 targets are visited per cycle).
 user_ids_file: data/user_ids.json
+
+# Replies-tab GraphQL query variant (threads_graphql.py): ours | doc | flags | full. The anonymous query answers "cannot see
+# user" for about a quarter of the users; an anonymous browser got the replies of one of them with another doc_id and a few
+# more relay flags. Compare on real usernames first: bash scripts/probe_tab.sh. Changing it forgets the hidden users.
+graphql_tab_variant: ours
+# autotune: back off below autotune_ok_backoff share of available exits (or above autotune_block_backoff blocked requests),
+# raise only above autotune_ok_raise (and below autotune_block_raise blocked). With ~60 own nodes a fifth resting after errors
+# is normal and kept autotune at its minimum with 0% blocked: for such a pool use 0.60 / 0.70.
+autotune_ok_backoff: 0.80
+autotune_ok_raise: 0.92
+autotune_block_backoff: 0.03
+autotune_block_raise: 0.01
+# An exit that fails again right after its rest is rested 2x, 4x ... longer, up to this factor of the base cooldown, until
+# it succeeds once. 1 = the old fixed cooldown.
+proxy_cooldown_max_factor: 4
