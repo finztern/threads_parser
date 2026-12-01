@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compare the Replies-tab GraphQL query variants on real usernames, INSIDE the running second container (so the requests go
-# through the same local sing-box nodes as the parser), with the latest code of the branch copied into /tmp/probe there
+# Compare the Replies-tab GraphQL query variants on real usernames, INSIDE a running parser container (the second one, or
+# else the one of this directory), so the requests go through the same local sing-box nodes as the parser, with the latest code of the branch copied into /tmp/probe there
 # (no rebuild, nothing in your project directories is changed). Run from the project root of the RUNNING parser:
 #   git fetch origin proxy-quality-scoring
 #   git show origin/proxy-quality-scoring:scripts/probe_tab.sh | bash -s [@user ...]
@@ -26,28 +26,37 @@ if [ "${PROBE_IN:-new}" = "old" ]; then
 else
   FILTER=(--filter "label=com.docker.compose.project=$NAME")
 fi
-CID="$(docker ps -q "${FILTER[@]}" --filter "label=com.docker.compose.service=parser" | head -1)"
+# Where to run: the second container if it is running, otherwise the parser of this directory (both have local sing-box nodes).
+CID="$(docker ps -q --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.service=parser" | head -1)"
+WHERE="the second container ($NAME)"
 if [ -z "$CID" ]; then
-  {
-    echo "The parser container (${PROBE_IN:-new}) is not running. What docker knows about it:"
-    docker ps -a "${FILTER[@]}" --format '  {{.Names}}   {{.Status}}'
-    for id in $(docker ps -aq "${FILTER[@]}" --filter "label=com.docker.compose.service=parser" | head -1); do
-      docker inspect --format '  exit code {{.State.ExitCode}}, oom-killed {{.State.OOMKilled}}, error "{{.State.Error}}", finished {{.State.FinishedAt}}' "$id"
-      echo "  last log lines:"
-      docker logs --tail 15 "$id" 2>&1 | cut -c1-220 | sed -E -e 's#(vless|vmess|trojan|hysteria2|hy2|ss|tuic)://[^[:space:]]+#<node-link>#g' -e 's#[A-Za-z0-9_-]{32,}#<token>#g' -e 's/^/    /'
-    done
-    echo "Paste this. To probe in the OLD running container instead: PROBE_IN=old (give the usernames: the old code does not log them)."
-  } >&2
-  exit 1
+  CID="$(docker ps -q --filter "label=com.docker.compose.project.working_dir=$SRC" --filter "label=com.docker.compose.service=parser" | head -1)"
+  WHERE="the running parser of $SRC (the second container is not running)"
 fi
+[ -n "$CID" ] || die "no running parser container found (neither the second one nor the one of $SRC)"
+echo "running the probe inside: $WHERE"
 
+# Names from the log of the second container (a stopped one keeps its log), unless given as arguments.
 USERS=("$@")
 if [ ${#USERS[@]} -eq 0 ]; then
-  mapfile -t USERS < <(docker logs --since "${LOG_WINDOW:-72h}" "$CID" 2>&1 | grep -o 'hidden e\.g\. .*' | grep -o '@[A-Za-z0-9._]\+' | sort -u | head -12)
+  LOGCID="$(docker ps -aq --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.service=parser" | head -1)"
+  [ -n "$LOGCID" ] || LOGCID="$CID"
+  mapfile -t USERS < <(docker logs --since "${LOG_WINDOW:-72h}" "$LOGCID" 2>&1 | grep -o 'hidden e\.g\. .*' | grep -o '@[A-Za-z0-9._]\+' | sort -u | head -12)
 fi
 echo "users from the log / arguments: ${#USERS[@]}  (+4 random users of user_ids.json as a control)"
 
-docker exec "$CID" rm -rf /tmp/probe && true
+docker exec "$CID" rm -rf /tmp/probe >/dev/null 2>&1 || true
 docker cp "$TMP" "$CID:/tmp/probe" >/dev/null || die "could not copy the code into the container"
 trap 'docker exec "$CID" rm -rf /tmp/probe >/dev/null 2>&1; rm -rf "$TMP"' EXIT
-docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-4}" --ids-file /app/data/user_ids.json "${USERS[@]}" </dev/null
+
+# userIDs: the file of the second container's directory (it is on disk even when the container is stopped), else of this one.
+IDS_ARG=(--ids-file /nonexistent)
+for f in "$DEST/data/user_ids.json" "$SRC/data/user_ids.json"; do
+  if [ -f "$f" ]; then
+    docker cp "$f" "$CID:/tmp/probe/user_ids.json" >/dev/null && IDS_ARG=(--ids-file /tmp/probe/user_ids.json) && echo "userIDs from $f"
+    break
+  fi
+done
+[ "${IDS_ARG[1]}" = "/nonexistent" ] && echo "no user_ids.json found: userIDs will be taken from the HTML Replies page through the nodes (slower)"
+
+docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-4}" "${IDS_ARG[@]}" "${USERS[@]}" </dev/null
