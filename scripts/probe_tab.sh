@@ -6,7 +6,8 @@
 #   git show origin/proxy-quality-scoring:scripts/probe_tab.sh | bash -s [@user ...]
 # Without names it takes the "hidden e.g. @..." names from the log of the second container (last 72 h) plus 4 random users
 # of user_ids.json as a control. Settings: BRANCH, NAME (default threads_parser_new), NODES (default 4; 0 = straight from
-# this machine), LOG_WINDOW (default 72h).
+# this machine), LOG_WINDOW (default 72h), PROBE_IN=old (run in the old container of this directory: it has no user_ids.json,
+# so the userID of each name is fetched from its HTML page through the nodes, and the names must be given).
 set -uo pipefail
 BRANCH="${BRANCH:-proxy-quality-scoring}"
 NAME="${NAME:-threads_parser_new}"
@@ -20,8 +21,25 @@ git -C "$SRC" fetch -q origin "$BRANCH" || die "git fetch failed"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 git -C "$SRC" archive "origin/$BRANCH" scraper scripts | tar -x -C "$TMP" || die "could not export origin/$BRANCH"
 
-CID="$(docker ps -q --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.service=parser" | head -1)"
-[ -n "$CID" ] || die "the container of project $NAME is not running"
+if [ "${PROBE_IN:-new}" = "old" ]; then
+  FILTER=(--filter "label=com.docker.compose.project.working_dir=$SRC")   # the running parser of this directory
+else
+  FILTER=(--filter "label=com.docker.compose.project=$NAME")
+fi
+CID="$(docker ps -q "${FILTER[@]}" --filter "label=com.docker.compose.service=parser" | head -1)"
+if [ -z "$CID" ]; then
+  {
+    echo "The parser container (${PROBE_IN:-new}) is not running. What docker knows about it:"
+    docker ps -a "${FILTER[@]}" --format '  {{.Names}}   {{.Status}}'
+    for id in $(docker ps -aq "${FILTER[@]}" --filter "label=com.docker.compose.service=parser" | head -1); do
+      docker inspect --format '  exit code {{.State.ExitCode}}, oom-killed {{.State.OOMKilled}}, error "{{.State.Error}}", finished {{.State.FinishedAt}}' "$id"
+      echo "  last log lines:"
+      docker logs --tail 15 "$id" 2>&1 | cut -c1-220 | sed -E -e 's#(vless|vmess|trojan|hysteria2|hy2|ss|tuic)://[^[:space:]]+#<node-link>#g' -e 's#[A-Za-z0-9_-]{32,}#<token>#g' -e 's/^/    /'
+    done
+    echo "Paste this. To probe in the OLD running container instead: PROBE_IN=old (give the usernames: the old code does not log them)."
+  } >&2
+  exit 1
+fi
 
 USERS=("$@")
 if [ ${#USERS[@]} -eq 0 ]; then
