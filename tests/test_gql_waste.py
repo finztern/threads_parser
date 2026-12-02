@@ -27,8 +27,8 @@ RATE_LIMIT = b'{"errors":[{"message":"Please wait a few minutes before you try a
 EMPTY_TAB = b'{"data":{"mediaData":{"edges":[]}}}'
 
 
-def make_client():
-    pool = MixedPool(None, ProxyPool([f"http://10.0.0.{i}:80" for i in range(8)]), 1.0)
+def make_client(exits=8):
+    pool = MixedPool(None, ProxyPool([f"http://10.0.0.{i}:80" for i in range(exits)]), 1.0)
     return ThreadsHttpClient(pool, timeout=20.0, attempts=3, parse_workers=None, static_timeout=12.0)
 
 
@@ -90,11 +90,32 @@ class UserIds(unittest.TestCase):
         client.close()
 
 
+class PerProxyGql:
+    """Network stand-in that answers per exit: HIDDEN / ok / RATE_LIMIT chosen by `plan` {proxy: body}; counts calls per exit."""
+
+    def __init__(self, client, plan, default=None):
+        self.calls = []
+        self.plan = plan
+        self.default = default
+
+        async def request(proxy, make, timeout):
+            self.calls.append(proxy)
+            return self.plan.get(proxy, self.default)
+
+        client._gql_request = request
+
+
+def rr_client(exits=8):
+    client = make_client(exits)
+    client._pool.set_scoring(False)  # plain round-robin: the order of exits is deterministic
+    return client
+
+
 class HiddenUser(unittest.TestCase):
-    def test_hidden_user_costs_one_request_not_three_and_is_skipped_afterwards(self):
-        client = make_client()
+    def test_two_exits_that_agree_make_the_user_hidden_and_he_is_skipped_afterwards(self):
+        client = rr_client()
         client._user_ids["ghost"] = "99"
-        fake = FakeGql(client, HIDDEN)
+        fake = FakeGql(client, HIDDEN)  # every exit says "cannot see user"
 
         async def go():
             first = await client.fetch_user_replies_gql("ghost")
@@ -102,9 +123,10 @@ class HiddenUser(unittest.TestCase):
             return first, second
 
         first, second = asyncio.run(go())
-        self.assertEqual(first, ("failed", []))  # caller falls back to the page
+        self.assertEqual(first, ("failed", []))  # the caller falls back to the page
         self.assertEqual(second, ("failed", []))
-        self.assertEqual(fake.calls, 1)  # 1 request, then skipped (it used to be 3 + 3 + ...)
+        self.assertEqual(fake.calls, 2)  # a second opinion, then enough; the second call is skipped (0 requests)
+        self.assertEqual(client.stats["gql_tab_hidden_answers"], 2)
         self.assertEqual(client.stats["gql_tab_no_user"], 1)
         self.assertEqual(client.stats["gql_tab_skipped"], 1)
         self.assertEqual(client.stats["gql_bad_answer"], 0)
@@ -112,7 +134,7 @@ class HiddenUser(unittest.TestCase):
         client.close()
 
     def test_skip_expires(self):
-        client = make_client()
+        client = rr_client()
         client._user_ids["ghost"] = "99"
         fake = FakeGql(client, HIDDEN)
 
@@ -122,26 +144,79 @@ class HiddenUser(unittest.TestCase):
             await client.fetch_user_replies_gql("ghost")
 
         asyncio.run(go())
-        self.assertEqual(fake.calls, 2)
+        self.assertEqual(fake.calls, 4)  # 2 + 2
         client.close()
 
     def test_other_errors_are_still_retried_on_other_exits(self):
-        client = make_client()
+        client = rr_client()
         client._user_ids["bob"] = "5"
         fake = FakeGql(client, RATE_LIMIT)  # about the exit, not the user
         label, posts = asyncio.run(client.fetch_user_replies_gql("bob"))
         self.assertEqual((label, posts), ("failed", []))
         self.assertEqual(fake.calls, 3)  # all http_attempts used, as before
         self.assertEqual(client.stats["gql_bad_answer"], 3)
+        self.assertEqual(client.stats["gql_tab_no_user"], 0)
         client.close()
 
     def test_normal_answer_is_unaffected(self):
-        client = make_client()
+        client = rr_client()
         client._user_ids["bob"] = "5"
         fake = FakeGql(client, EMPTY_TAB)
         label, posts = asyncio.run(client.fetch_user_replies_gql("bob"))
         self.assertEqual((label, posts, fake.calls), ("ok", [], 1))
         self.assertEqual(client.stats["gql_tab_ok"], 1)
+        client.close()
+
+
+class HiddenExit(unittest.TestCase):
+    """The survey found exits that say "cannot see user" for every user: they are rested, the users are not."""
+
+    def setup(self):
+        client = rr_client(2)  # two exits: the bad one is asked in every call, so strikes add up
+        bad = client._pool._static._proxies[0]  # the pool shuffles its list once; round-robin asks this exit first
+        fake = PerProxyGql(client, {bad: HIDDEN}, default=EMPTY_TAB)
+        for name in ("a", "b", "c", "d"):
+            client._user_ids[name] = "1"
+        return client, bad, fake
+
+    def test_the_user_is_not_blamed_when_another_exit_sees_him(self):
+        client, bad, fake = self.setup()
+
+        async def go():
+            return [await client.fetch_user_replies_gql(n) for n in ("a", "b", "c", "d")]
+
+        results = asyncio.run(go())
+        self.assertTrue(all(label == "ok" for label, _ in results))
+        self.assertEqual(client._gql_tab_skip, {})  # nobody was skipped
+        self.assertEqual(client.stats["gql_tab_no_user"], 0)
+        client.close()
+
+    def test_an_exit_with_enough_strikes_rests_and_is_not_asked_again(self):
+        client, bad, fake = self.setup()
+
+        async def go():
+            for n in ("a", "b", "c", "d"):
+                await client.fetch_user_replies_gql(n)
+
+        asyncio.run(go())
+        self.assertEqual(client.stats["gql_tab_exit_rested"], 1)
+        self.assertGreater(client._gql_block[bad] - time.monotonic(), 1700)  # 30 minutes
+        asked_after_rest = fake.calls[fake.calls.index(bad) :]
+        self.assertEqual(asked_after_rest.count(bad), 2)  # two strikes, then never again in these four calls
+        client.close()
+
+    def test_an_exit_that_sees_users_forgives_its_strikes(self):
+        client, bad, fake = self.setup()
+        client._gql_hidden_strikes[bad] = 1
+        fake.plan = {}  # the exit recovered: it answers normally now
+
+        async def go():
+            await client.fetch_user_replies_gql("a")
+            await client.fetch_user_replies_gql("b")
+
+        asyncio.run(go())
+        self.assertNotIn(bad, client._gql_hidden_strikes)
+        self.assertNotIn(bad, client._gql_block)
         client.close()
 
 

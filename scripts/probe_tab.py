@@ -80,6 +80,11 @@ def load_ids(path: str) -> dict[str, str]:
     return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
 
 
+def hidden_total(client) -> int:
+    """Raw 'cannot see user' answers plus user-level conclusions (either one means the exit said so)."""
+    return client.stats["gql_tab_hidden_answers"] + client.stats["gql_tab_no_user"]
+
+
 def fmt(counts: Counter) -> str:
     parts = [f"{name}{counts[key]}" for key, name in (("ok", "ok"), ("hid", "hidden"), ("fail", "fail")) if counts[key]]
     return " ".join(parts) or "-"
@@ -114,11 +119,11 @@ async def probe(
             for _ in range(trials):
                 getattr(client, "_gql_block", {}).clear()
                 getattr(client, "_gql_tab_skip", {}).clear()
-                hidden_before = client.stats["gql_tab_no_user"]
+                hidden_before = hidden_total(client)
                 glabel, _gposts = await client.fetch_user_replies_gql(name)
                 if glabel == "ok":
                     counts["ok"] += 1
-                elif client.stats["gql_tab_no_user"] > hidden_before:
+                elif hidden_total(client) > hidden_before:
                     counts["hid"] += 1
                 else:
                     counts["fail"] += 1
@@ -199,11 +204,11 @@ async def survey(exits: list[str], names: list[str], ids: dict, first: int = 5, 
             client = clients[proxy]
             getattr(client, "_gql_block", {}).clear()
             getattr(client, "_gql_tab_skip", {}).clear()
-            hidden0, rejected0 = client.stats["gql_tab_no_user"], client.status_kinds["401_gql"]
+            hidden0, rejected0 = hidden_total(client), client.status_kinds["401_gql"]
             label, _posts = await client.fetch_user_replies_gql(name)
             if label == "ok":
                 outcome[proxy][name] = "ok"
-            elif client.stats["gql_tab_no_user"] > hidden0:
+            elif hidden_total(client) > hidden0:
                 outcome[proxy][name] = "hidden"
             elif client.status_kinds["401_gql"] > rejected0:
                 outcome[proxy][name] = "401"
@@ -228,10 +233,11 @@ def render_survey(result: dict) -> str:
     per_exit = {proxy: Counter(outcome[proxy].values()) for proxy in exits}
     order = sorted(exits, key=lambda p: (-per_exit[p]["hidden"], -per_exit[p]["401"], p))
     lines = [f"{len(exits)} exits x {len(names)} users, one query each (users: {', '.join('@' + n for n in names)})", "",
-             "exit  country   ok  hidden  401  fail"]
+             "exit  country   ok  hidden  401  fail  order (o ok, h hidden, 4 401, f fail; one letter per user)"]
     for rank, proxy in enumerate(order, 1):
         c = per_exit[proxy]
-        lines.append(f"#{rank:02d}   {countries[proxy]:7s} {c['ok']:3d} {c['hidden']:7d} {c['401']:4d} {c['fail']:5d}")
+        seq = "".join({"ok": "o", "hidden": "h", "401": "4", "fail": "f"}[v] for v in outcome[proxy].values())
+        lines.append(f"#{rank:02d}   {countries[proxy]:7s} {c['ok']:3d} {c['hidden']:7d} {c['401']:4d} {c['fail']:5d}  {seq}")
     total = sum(per_exit.values(), Counter())
     lines += ["", f"all queries: ok {total['ok']}, hidden {total['hidden']}, 401 {total['401']}, fail {total['fail']}"]
     by_country: dict[str, Counter] = {}

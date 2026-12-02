@@ -176,9 +176,13 @@ replies_tab: true
 # Share of targets that also open the profile page; the rest only open the Replies tab (1.0 = old behaviour).
 profile_page_ratio: 0.2
 
-# GraphQL Replies tab: the anonymous query answers "cannot see user" for some users. That is an answer about the user,
-# not the exit, so it is not retried on other proxies; the user goes back to the Replies page and the GraphQL query is
-# not tried again for this many hours.
+# GraphQL Replies tab: some EXITS answer "cannot see user" for every user (a survey of 43 exits: 5 did, for all 8 users that the other
+# exits could see). So the answer is first blamed on the exit: the query is repeated on another exit; if that one sees the user, the
+# first exit gets a strike, and after graphql_hidden_exit_strikes strikes it rests from GraphQL for graphql_hidden_exit_block_minutes
+# (page fetches keep using it). Only when two different exits agree is the user hidden: it goes back to the Replies page and the
+# GraphQL query is not tried for it for graphql_tab_skip_hours.
+graphql_hidden_exit_strikes: 2
+graphql_hidden_exit_block_minutes: 30
 graphql_tab_skip_hours: 6
 # username -> numeric id for the GraphQL tab query. Kept on disk, otherwise a restart sends every tab back to the
 # ~1 MB page until the ids are relearned (only ~3000 targets are visited per cycle).

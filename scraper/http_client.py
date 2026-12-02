@@ -145,6 +145,11 @@ class ThreadsHttpClient:
         self._tab_skip_seconds = 6 * 3600.0
         self._tab_variant = "ours"  # Replies-tab query variant, see threads_graphql.TAB_VARIANTS
         self._hidden_examples: list[str] = []  # a few usernames per cycle, for the log (to open them in a browser)
+        # Some exits answer "cannot see user" for EVERY user (survey of 43 exits: 5 did, for 8 of 8 users the other exits could
+        # see). So the answer is first blamed on the exit: strikes per exit, and a rest from GraphQL after enough of them.
+        self._gql_hidden_strikes: dict[str, int] = {}
+        self._hidden_strikes = 2
+        self._hidden_block_seconds = 1800.0
         self._tab_gql = False  # Replies tab through GraphQL (set by the worker from config graphql_tabs)
         self._tab_first = 5
         self._direct_pool = DirectPool()
@@ -578,6 +583,7 @@ class ThreadsHttpClient:
     async def _gql_run(self, make, parse_fn, arg: str, tab: bool = False, direct: bool = False):
         """Shared transport of both GraphQL queries: (label, posts, cursor, has_next)."""
         pool = self._direct_pool if direct else self._pool
+        hidden_from: list[str] = []  # exits that answered "cannot see user" during this call
         for attempt in range(self._attempts):
             await self._pace()
             async with self._req_sem:
@@ -632,11 +638,17 @@ class ThreadsHttpClient:
                 ok, posts, cursor, has_next = await self._parse(parse_fn, body, arg)
             if not ok:
                 if parse_fn is parse_graphql_tab and b"cannot see user" in body[:400]:
-                    # An answer about the USER, not about this exit: another proxy gives the same answer, so do not
-                    # burn the remaining attempts on it (they were ~25% of all requests).
-                    self.stats["gql_tab_no_user"] += 1
-                    pool.ok(proxy, time.monotonic() - t_request)
-                    return "no_user", [], None, False
+                    # Blame the exit first: ask another one. Two different exits that agree mean the user is hidden.
+                    self.stats["gql_tab_hidden_answers"] += 1
+                    pool.ok(proxy, time.monotonic() - t_request)  # the exit itself works
+                    if proxy not in hidden_from:
+                        hidden_from.append(proxy)
+                    if len(hidden_from) >= 2:
+                        self.stats["gql_tab_no_user"] += 1
+                        for exit_proxy in hidden_from:
+                            self._gql_hidden_strikes.pop(exit_proxy, None)  # they were right, no strike
+                        return "no_user", [], None, False
+                    continue
                 self.stats["gql_bad_answer"] += 1
                 kind = "search" if parse_fn is parse_graphql_search else "tab" if tab else "replies"
                 self.error_kinds[f"gql {kind} bad answer: " + re.sub(r"\d+", "N", body[:110].decode("utf-8", "replace"))] += 1
@@ -644,6 +656,15 @@ class ThreadsHttpClient:
             pool.ok(proxy, time.monotonic() - t_request)
             self.stats[f"src_{src}_ok"] += 1
             self.stats["gql_comments"] += len(posts)
+            self._gql_hidden_strikes.pop(proxy, None)  # it can see users: forgive
+            for exit_proxy in hidden_from:  # another exit saw the user these could not: a strike for each of them
+                strikes = self._gql_hidden_strikes.get(exit_proxy, 0) + 1
+                if strikes >= self._hidden_strikes:
+                    self._gql_hidden_strikes.pop(exit_proxy, None)
+                    self._gql_block[exit_proxy] = time.monotonic() + self._hidden_block_seconds
+                    self.stats["gql_tab_exit_rested"] += 1
+                else:
+                    self._gql_hidden_strikes[exit_proxy] = strikes
             return "ok", posts, cursor, has_next
         return "failed", [], None, False
 
