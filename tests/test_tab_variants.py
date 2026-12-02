@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import sys
-import time
 import unittest
 from collections import Counter
 from pathlib import Path
