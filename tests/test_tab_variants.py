@@ -213,6 +213,54 @@ class ProbeHelpers(unittest.TestCase):
         self.assertIn("status login_tab: 3", text)
 
 
+class Survey(unittest.TestCase):
+    def test_survey_tells_exit_dependence_apart_from_user_dependence(self):
+        import probe_tab
+
+        plan = {  # (exit, user) -> outcome
+            ("a", "u1"): "hidden", ("a", "u2"): "ok", ("a", "u3"): "hidden",
+            ("b", "u1"): "ok", ("b", "u2"): "ok", ("b", "u3"): "hidden",
+            ("c", "u1"): "401", ("c", "u2"): "fail", ("c", "u3"): "ok",
+        }
+
+        class Client:
+            def __init__(self, exit_name):
+                self.exit = exit_name
+                self._user_ids = {}
+                self.stats = Counter()
+                self.status_kinds = Counter()
+                self.closed = False
+
+            async def fetch_user_replies_gql(self, name):
+                outcome = plan[(self.exit, name)]
+                if outcome == "ok":
+                    return "ok", [object()]
+                if outcome == "hidden":
+                    self.stats["gql_tab_no_user"] += 1
+                if outcome == "401":
+                    self.status_kinds["401_gql"] += 1
+                return "failed", []
+
+            def close(self):
+                self.closed = True
+
+        async def fake_geo(proxy):
+            return {"a": "TR", "b": "DE", "c": "DE"}[proxy]
+
+        result = asyncio.run(
+            probe_tab.survey(["a", "b", "c"], ["u1", "u2", "u3", "nobody"], {"u1": "1", "u2": "2", "u3": "3"}, factory=Client, geo=True, geo_fn=fake_geo)
+        )
+        self.assertEqual(result["names"], ["u1", "u2", "u3"])  # "nobody" has no userID
+        self.assertEqual(result["outcome"]["a"], {"u1": "hidden", "u2": "ok", "u3": "hidden"})
+        self.assertEqual(result["outcome"]["c"], {"u1": "401", "u2": "fail", "u3": "ok"})
+        text = probe_tab.render_survey(result)
+        self.assertIn("users hidden on at least one exit: 2 of 3; of them ok on another exit: 2", text)  # u1 ok on b, u3 ok on c
+        self.assertIn("exits that answered 'hidden' at least once: 2 of 3", text)
+        self.assertIn("TR: 1 exits, 1 / 2 / 0 / 0", text)
+        self.assertIn("DE: 2 exits, 3 / 1 / 1 / 1", text)
+        self.assertLess(text.index("#01   TR"), text.index("#02"))  # the exit with most 'hidden' comes first
+
+
 class AutotuneThresholds(unittest.TestCase):
     def tune(self):
         return {"conc": 20, "prev_conc": None, "prev_rps": 0.0, "hold": 0}

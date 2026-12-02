@@ -59,4 +59,6 @@ for f in "$DEST/data/user_ids.json" "$SRC/data/user_ids.json"; do
 done
 [ "${IDS_ARG[1]}" = "/nonexistent" ] && echo "no user_ids.json found: userIDs will be taken from the HTML Replies page through the nodes (slower)"
 
-docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-8}" "${IDS_ARG[@]}" "${USERS[@]}" </dev/null
+EXTRA=()
+[ "${SURVEY:-0}" = "1" ] && EXTRA=(--survey --geo --max-users "${MAX_USERS:-8}")
+docker exec -w /app "$CID" python3 /tmp/probe/scripts/probe_tab.py --random 4 --nodes "${NODES:-8}" "${EXTRA[@]}" "${IDS_ARG[@]}" "${USERS[@]}" </dev/null

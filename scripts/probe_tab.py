@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scraper.http_client import ThreadsHttpClient  # noqa: E402
 from scraper.mixed_pool import MixedPool  # noqa: E402
-from scraper.proxies import DirectPool, ProxyPool  # noqa: E402
+from scraper.proxies import DirectPool, ProxyPool, transport_options  # noqa: E402
 from scraper.threads_graphql import TAB_VARIANTS  # noqa: E402
 
 
@@ -161,6 +161,99 @@ def render(rows: list[dict], client: ThreadsHttpClient | None = None) -> str:
     return "\n".join(lines)
 
 
+async def geo_of(proxy: str) -> str:
+    """Two-letter country of an exit (ipinfo.io through the exit), '??' when it cannot be told."""
+    from curl_cffi.requests import AsyncSession
+
+    try:
+        session_opts, request_opts = transport_options(proxy)
+        async with AsyncSession(timeout=12, **session_opts) as session:
+            response = await session.get("https://ipinfo.io/country", **request_opts)
+        text = response.text.strip()
+        return text if response.status_code == 200 and len(text) == 2 else "??"
+    except Exception:  # noqa: BLE001
+        return "??"
+
+
+async def survey(exits: list[str], names: list[str], ids: dict, first: int = 5, concurrency: int = 8, geo: bool = False, factory=None, geo_fn=None) -> dict:
+    """One query per (exit, user), every exit on its own: is "cannot see user" a property of the user, or of the exit?
+    Users are the outer loop, so one exit gets one query per round (no GraphQL rate limit), exits run `concurrency` at a time."""
+    def make(proxy: str):
+        if factory is not None:
+            return factory(proxy)
+        client = ThreadsHttpClient(MixedPool(None, ProxyPool([proxy]), 1.0), timeout=25.0, attempts=1, parse_workers=None)
+        client._tab_gql = False
+        client._tab_first = first
+        return client
+
+    clients = {proxy: make(proxy) for proxy in exits}
+    names = [n for n in names if n.lower() in ids]
+    for client in clients.values():
+        for name in names:
+            client._user_ids[name.lower()] = ids[name.lower()]
+    outcome: dict[str, dict[str, str]] = {proxy: {} for proxy in exits}
+    sem = asyncio.Semaphore(concurrency)
+
+    async def one(proxy: str, name: str) -> None:
+        async with sem:
+            client = clients[proxy]
+            getattr(client, "_gql_block", {}).clear()
+            getattr(client, "_gql_tab_skip", {}).clear()
+            hidden0, rejected0 = client.stats["gql_tab_no_user"], client.status_kinds["401_gql"]
+            label, _posts = await client.fetch_user_replies_gql(name)
+            if label == "ok":
+                outcome[proxy][name] = "ok"
+            elif client.stats["gql_tab_no_user"] > hidden0:
+                outcome[proxy][name] = "hidden"
+            elif client.status_kinds["401_gql"] > rejected0:
+                outcome[proxy][name] = "401"
+            else:
+                outcome[proxy][name] = "fail"
+
+    for name in names:
+        await asyncio.gather(*(one(proxy, name) for proxy in exits))
+    countries = dict.fromkeys(exits, "--")
+    if geo:
+        found = await asyncio.gather(*(geo_fn(p) if geo_fn else geo_of(p) for p in exits))
+        countries = dict(zip(exits, found))
+    for client in clients.values():
+        close = getattr(client, "close", None)
+        if close:
+            close()
+    return {"names": names, "exits": exits, "outcome": outcome, "countries": countries}
+
+
+def render_survey(result: dict) -> str:
+    names, exits, outcome, countries = result["names"], result["exits"], result["outcome"], result["countries"]
+    per_exit = {proxy: Counter(outcome[proxy].values()) for proxy in exits}
+    order = sorted(exits, key=lambda p: (-per_exit[p]["hidden"], -per_exit[p]["401"], p))
+    lines = [f"{len(exits)} exits x {len(names)} users, one query each (users: {', '.join('@' + n for n in names)})", "",
+             "exit  country   ok  hidden  401  fail"]
+    for rank, proxy in enumerate(order, 1):
+        c = per_exit[proxy]
+        lines.append(f"#{rank:02d}   {countries[proxy]:7s} {c['ok']:3d} {c['hidden']:7d} {c['401']:4d} {c['fail']:5d}")
+    total = sum(per_exit.values(), Counter())
+    lines += ["", f"all queries: ok {total['ok']}, hidden {total['hidden']}, 401 {total['401']}, fail {total['fail']}"]
+    by_country: dict[str, Counter] = {}
+    for proxy in exits:
+        by_country.setdefault(countries[proxy], Counter()).update(per_exit[proxy])
+    if len(by_country) > 1 or "--" not in by_country:
+        lines.append("by country (exits, ok / hidden / 401 / fail):")
+        for country, c in sorted(by_country.items(), key=lambda kv: -kv[1]["hidden"]):
+            lines.append(f"  {country}: {sum(1 for p in exits if countries[p] == country)} exits, {c['ok']} / {c['hidden']} / {c['401']} / {c['fail']}")
+    both = 0
+    for name in names:
+        seen = {outcome[p].get(name) for p in exits}
+        if "hidden" in seen and "ok" in seen:
+            both += 1
+    ever_hidden = sum(1 for n in names if any(outcome[p].get(n) == "hidden" for p in exits))
+    lines += ["", f"users hidden on at least one exit: {ever_hidden} of {len(names)}; of them ok on another exit: {both}",
+              "  (all of them => 'cannot see user' depends on the exit, retrying on another exit helps; none => it depends on the user)"]
+    exits_with_hidden = sum(1 for p in exits if per_exit[p]["hidden"])
+    lines.append(f"exits that answered 'hidden' at least once: {exits_with_hidden} of {len(exits)}")
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("users", nargs="*", help="usernames, with or without @")
@@ -169,6 +262,9 @@ def main() -> None:
     parser.add_argument("--nodes", type=int, default=8, help="use this many local sing-box nodes (0 = straight from this machine)")
     parser.add_argument("--first", type=int, default=5, help="replies asked per query (the parser uses graphql_tab_first)")
     parser.add_argument("--pause", type=float, default=1.5, help="seconds between queries (a GraphQL rate limit per exit answers 401)")
+    parser.add_argument("--survey", action="store_true", help="one query per (exit, user) on every exit in use, plus the country of each exit")
+    parser.add_argument("--geo", action="store_true", help="with --survey: look up the country of every exit (ipinfo.io through the exit)")
+    parser.add_argument("--max-users", type=int, default=8, help="with --survey: how many users")
     parser.add_argument("--trials", type=int, default=2, help="queries per user and variant (different exits)")
     args = parser.parse_args()
 
@@ -179,6 +275,15 @@ def main() -> None:
     if not names:
         sys.exit("no usernames (give some, or --random N with a user_ids.json)")
 
+    if args.survey:
+        counts = singbox_ports()
+        in_use = sorted((p for p, c in counts.items() if c > 0), key=lambda p: (-counts[p], p))
+        if not in_use:
+            sys.exit("the parser holds no live connections to any node (idle?): nothing to survey")
+        chosen_names = [n for n in names if n.lower() in ids][: args.max_users]
+        print(f"survey of {len(in_use)} exits the parser is connected to, {len(chosen_names)} users (userIDs known for {len(chosen_names)} of {len(names)})")
+        print(render_survey(asyncio.run(survey([f"socks5h://127.0.0.1:{p}" for p in in_use], chosen_names, ids, args.first, geo=args.geo))))
+        return
     counts = singbox_ports() if args.nodes > 0 else {}
     if counts:
         chosen, in_use = choose_ports(counts, args.nodes)
