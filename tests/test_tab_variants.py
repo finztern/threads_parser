@@ -138,15 +138,32 @@ class ProbeHelpers(unittest.TestCase):
         "   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99999 1 0 100 0 0 10 0\n"
         "   2: 0100007F:C351 0100007F:9999 01 00000000:00000000 00:00000000 00000000     0        0 12346 1 0 100 0 0 10 0\n"
         "   3: 0100007F:C352 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555 1 0 100 0 0 10 0\n"
+        "   4: 0100007F:C353 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12347 1 0 100 0 0 10 0\n"
+        "   5: 0100007F:C350 0100007F:A001 01 00000000:00000000 00:00000000 00000000     0        0 70001 1 0 100 0 0 10 0\n"
+        "   6: 0100007F:C350 0100007F:A002 01 00000000:00000000 00:00000000 00000000     0        0 70002 1 0 100 0 0 10 0\n"
+        "   7: 0100007F:C353 0100007F:A003 01 00000000:00000000 00:00000000 00000000     0        0 70003 1 0 100 0 0 10 0\n"
+        "   8: 0100007F:C350 0100007F:A004 06 00000000:00000000 00:00000000 00000000     0        0 70004 1 0 100 0 0 10 0\n"
     )
 
-    def test_listeners_of_our_sockets_only(self):
+    def test_listeners_of_our_sockets_with_their_live_connections(self):
         import probe_tab
 
-        # 0xC350 = 50000: loopback + LISTEN + ours. Not 22 (all interfaces), not 50001 (established), not 50002 (not ours).
-        self.assertEqual(probe_tab.parse_listeners(self.TCP, {"12345", "12346", "99999"}), [50000])
-        self.assertEqual(probe_tab.parse_listeners(self.TCP, set()), [])
-        self.assertEqual(probe_tab.parse_listeners("garbage", {"1"}), [])
+        # 0xC350 = 50000 (two established, one TIME_WAIT), 0xC353 = 50003 (one established), 0xC351 is not listening,
+        # 0xC352 is not ours, port 22 listens on all interfaces.
+        ours = {"12345", "12346", "99999", "12347"}
+        self.assertEqual(probe_tab.parse_listeners(self.TCP, ours), {50000: 2, 50003: 1})
+        self.assertEqual(probe_tab.parse_listeners(self.TCP, set()), {})
+        self.assertEqual(probe_tab.parse_listeners("garbage", {"1"}), {})
+
+    def test_the_nodes_in_use_are_chosen_by_live_connections(self):
+        import probe_tab
+
+        counts = {40000: 0, 40001: 5, 40002: 0, 40003: 2, 40004: 9, 40005: 0}
+        self.assertEqual(probe_tab.choose_ports(counts, 2), ([40004, 40001], 3))
+        self.assertEqual(probe_tab.choose_ports(counts, 10), ([40004, 40001, 40003], 3))  # never the dead ones
+        ports, in_use = probe_tab.choose_ports({40000: 0, 40001: 0, 40002: 0}, 2)  # idle parser: random fallback
+        self.assertEqual(in_use, 0)
+        self.assertEqual(len(ports), 2)
 
     def test_load_ids_is_tolerant(self):
         import tempfile

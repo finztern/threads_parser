@@ -26,29 +26,28 @@ from scraper.proxies import DirectPool, ProxyPool  # noqa: E402
 from scraper.threads_graphql import TAB_VARIANTS  # noqa: E402
 
 
-def parse_listeners(tcp_table: str, inodes: set[str]) -> list[int]:
-    """Loopback ports in LISTEN state (/proc/net/tcp text) whose socket inode is in `inodes`."""
-    ports = []
+def parse_listeners(tcp_table: str, inodes: set[str]) -> dict[int, int]:
+    """/proc/net/tcp text -> {loopback LISTEN port whose socket inode is in `inodes`: established connections to it}.
+    One sing-box opens a SOCKS port for ALL ~200 candidate nodes, but the parser only uses the best ~60 and keeps live
+    connections to exactly those: the connection count tells the nodes in use from the dead ones."""
+    rows = []
     for line in tcp_table.splitlines()[1:]:
         fields = line.split()
-        if len(fields) < 10:
-            continue
-        address, state, inode = fields[1], fields[3], fields[9]
-        host, _, port = address.partition(":")
-        if state == "0A" and host == "0100007F" and inode in inodes:
-            ports.append(int(port, 16))
-    return sorted(set(ports))
+        if len(fields) >= 10:
+            host, _, port = fields[1].partition(":")
+            rows.append((host, int(port, 16), fields[3], fields[9]))
+    listening = {port for host, port, state, inode in rows if state == "0A" and host == "0100007F" and inode in inodes}
+    established = Counter(port for host, port, state, _ in rows if state == "01" and host == "0100007F" and port in listening)
+    return {port: established[port] for port in sorted(listening)}
 
 
-def singbox_ports() -> list[int]:
-    """SOCKS ports of the sing-box processes of this container (read from /proc, no credentials are touched)."""
+def singbox_ports() -> dict[int, int]:
+    """SOCKS ports of this container's sing-box with their live connection counts (read from /proc, no credentials)."""
     inodes: set[str] = set()
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             if Path(f"/proc/{pid}/comm").read_text().strip() != "sing-box":
                 continue
-            if b"sb_check_" in Path(f"/proc/{pid}/cmdline").read_bytes():
-                continue  # the short-lived instance that tests the ~200 candidates; its ports are gone minutes later
             for fd in os.listdir(f"/proc/{pid}/fd"):
                 try:
                     link = os.readlink(f"/proc/{pid}/fd/{fd}")
@@ -61,7 +60,16 @@ def singbox_ports() -> list[int]:
     try:
         return parse_listeners(Path("/proc/net/tcp").read_text(), inodes)
     except OSError:
-        return []
+        return {}
+
+
+def choose_ports(counts: dict[int, int], wanted: int) -> tuple[list[int], int]:
+    """The `wanted` nodes the parser uses most (most live connections). Returns (ports, how many nodes are in use at all);
+    when nothing is connected (the parser is idle) a random sample, which is mostly dead nodes."""
+    in_use = sorted((p for p, c in counts.items() if c > 0), key=lambda p: (-counts[p], p))
+    if in_use:
+        return in_use[:wanted], len(in_use)
+    return random.sample(sorted(counts), min(wanted, len(counts))), 0
 
 
 def load_ids(path: str) -> dict[str, str]:
@@ -171,11 +179,13 @@ def main() -> None:
     if not names:
         sys.exit("no usernames (give some, or --random N with a user_ids.json)")
 
-    ports = singbox_ports() if args.nodes > 0 else []
-    if ports:
-        chosen = random.sample(ports, min(args.nodes, len(ports)))
+    counts = singbox_ports() if args.nodes > 0 else {}
+    if counts:
+        chosen, in_use = choose_ports(counts, args.nodes)
         pool = MixedPool(None, ProxyPool([f"socks5h://127.0.0.1:{p}" for p in chosen]), 1.0)
-        print(f"via {len(chosen)} of {len(ports)} local sing-box nodes; ids from file: {len(ids)} known, {sum(1 for n in names if n.lower() in ids)} of the {len(names)} users")
+        print(f"via {len(chosen)} of {in_use} nodes the parser is connected to ({len(counts)} ports in all, the rest are candidates that did not open Threads)"
+              if in_use else f"WARNING: the parser holds no live connections (idle?): {len(chosen)} random of {len(counts)} ports, mostly dead nodes")
+        print(f"userIDs: {len(ids)} known, {sum(1 for n in names if n.lower() in ids)} of the {len(names)} users")
     else:
         pool = DirectPool()
         print("no local sing-box nodes found: requests go straight from this machine (--nodes 0 asks for that)")
