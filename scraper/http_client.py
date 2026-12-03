@@ -155,6 +155,10 @@ class ThreadsHttpClient:
         self._direct_pool = DirectPool()
         self.search_direct = False  # search from the server's own address instead of the proxy exits
         self._gql_block: dict[str, float] = {}  # exit -> monotonic time until which GraphQL avoids it
+        # Consecutive GraphQL failures per exit (401, or resting for "cannot see user") without a success in between. A 17-minute
+        # pause left 32 of 52 exits still answering 401 to the first query, so a flat 3-minute block only repeats the failure.
+        self._gql_streak: dict[str, int] = {}
+        self._gql_rest_max = 6 * 3600.0
         self._executor: ProcessPoolExecutor | None = None
         # PARSE_SHM=1 sends pages to the parse worker through shared memory instead of pickle. Measured: not faster
         # (a new block per page costs more than the pickle it saves), so it is off by default.
@@ -580,6 +584,29 @@ class ThreadsHttpClient:
         self._user_ids_saved = time.monotonic()
         await asyncio.to_thread(self.save_user_ids_sync, path)
 
+    def _gql_rest(self, proxy: str, base: float) -> None:
+        """Keep GraphQL off this exit for `base` seconds, doubled for every consecutive failure, up to graphql_rest_max_hours.
+        A success (see _gql_run) starts it over. Page fetches keep using the exit."""
+        streak = self._gql_streak.get(proxy, 0) + 1
+        self._gql_streak[proxy] = streak
+        self._gql_block[proxy] = time.monotonic() + min(base * 2 ** min(streak - 1, 20), self._gql_rest_max)
+
+    def _gql_pick(self, pool, first: str) -> str | None:
+        """An exit that GraphQL may use now: `first` when it is free, else the first free one the pool hands out. None when every
+        exit is resting: the request is then not sent (it would fail) and the caller uses the page instead."""
+        now = time.monotonic()
+        if self._gql_block.get(first, 0.0) <= now:
+            return first
+        try:
+            draws = min(3 * len(pool), 300)
+        except TypeError:
+            draws = 1
+        for _ in range(draws):
+            candidate = pool.next()
+            if self._gql_block.get(candidate, 0.0) <= now:
+                return candidate
+        return None
+
     async def _gql_run(self, make, parse_fn, arg: str, tab: bool = False, direct: bool = False):
         """Shared transport of both GraphQL queries: (label, posts, cursor, has_next)."""
         pool = self._direct_pool if direct else self._pool
@@ -588,11 +615,10 @@ class ThreadsHttpClient:
             await self._pace()
             async with self._req_sem:
                 pick = getattr(pool, "next_retry", pool.next) if attempt > 0 else pool.next
-                proxy = pick()
-                for _ in range(6):  # skip exits the GraphQL endpoint rate-limited a moment ago
-                    if self._gql_block.get(proxy, 0.0) <= time.monotonic():
-                        break
-                    proxy = pool.next()
+                proxy = self._gql_pick(pool, pick())
+                if proxy is None:  # every exit is resting from GraphQL: a request now would only fail
+                    self.stats["gql_no_exit"] += 1
+                    return "failed", [], None, False
                 self.stats["requests"] += 1
                 src = pool.source(proxy) if hasattr(pool, "source") else "pool"
                 timeout = self._static_timeout if (src in ("static", "vpn") and self._static_timeout > 0) else self._timeout
@@ -608,7 +634,7 @@ class ThreadsHttpClient:
                     if exc.status == 401:
                         # "Please wait a few minutes": a rate limit of the GraphQL endpoint on this exit, not a stale token.
                         # Only GraphQL avoids this exit for a while; page fetches keep using it.
-                        self._gql_block[proxy] = time.monotonic() + 180.0
+                        self._gql_rest(proxy, 180.0)
                         continue
                     if exc.status in (403, 429) or exc.status >= 500:
                         self.stats["blocked"] += 1
@@ -657,11 +683,12 @@ class ThreadsHttpClient:
             self.stats[f"src_{src}_ok"] += 1
             self.stats["gql_comments"] += len(posts)
             self._gql_hidden_strikes.pop(proxy, None)  # it can see users: forgive
+            self._gql_streak.pop(proxy, None)
             for exit_proxy in hidden_from:  # another exit saw the user these could not: a strike for each of them
                 strikes = self._gql_hidden_strikes.get(exit_proxy, 0) + 1
                 if strikes >= self._hidden_strikes:
                     self._gql_hidden_strikes.pop(exit_proxy, None)
-                    self._gql_block[exit_proxy] = time.monotonic() + self._hidden_block_seconds
+                    self._gql_rest(exit_proxy, self._hidden_block_seconds)
                     self.stats["gql_tab_exit_rested"] += 1
                 else:
                     self._gql_hidden_strikes[exit_proxy] = strikes

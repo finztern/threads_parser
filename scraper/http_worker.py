@@ -404,6 +404,7 @@ async def http_runner(
                                 client._tab_gql = bool(cfg.get("graphql_tabs", False))
                                 client._tab_skip_seconds = float(cfg.get("graphql_tab_skip_hours", 6)) * 3600.0
                                 client._hidden_strikes = max(1, int(cfg.get("graphql_hidden_exit_strikes", 2)))
+                                client._gql_rest_max = float(cfg.get("graphql_rest_max_hours", 6)) * 3600.0
                                 client._hidden_block_seconds = float(cfg.get("graphql_hidden_exit_block_minutes", 30)) * 60.0
                                 client.set_tab_variant(str(cfg.get("graphql_tab_variant", "ours")))
                                 client._tab_first = int(cfg.get("graphql_tab_first", 5))
@@ -767,12 +768,13 @@ async def http_runner(
                     )
                 if delta.get("gql_tab_ok") or delta.get("gql_tab_fallback"):
                     LOGGER.info(
-                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d, exits rested=%d), known userIDs=%d, hidden e.g. %s",
+                        "graphql tabs: ok=%d, fallback_to_page=%d (no userID yet, hidden or rejected; hidden user=%d, skipped=%d, exits rested=%d, no free exit=%d), known userIDs=%d, hidden e.g. %s",
                         delta.get("gql_tab_ok", 0),
                         delta.get("gql_tab_fallback", 0),
                         delta.get("gql_tab_no_user", 0),
                         delta.get("gql_tab_skipped", 0),
                         delta.get("gql_tab_exit_rested", 0),
+                        delta.get("gql_no_exit", 0),
                         len(client._user_ids),
                         ", ".join("@" + u for u in client._hidden_examples) or "-",
                     )

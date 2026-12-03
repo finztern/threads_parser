@@ -202,3 +202,9 @@ autotune_block_raise: 0.01
 # An exit that fails again right after its rest is rested 2x, 4x ... longer, up to this factor of the base cooldown, until
 # it succeeds once. 1 = the old fixed cooldown.
 proxy_cooldown_max_factor: 4
+# An exit that keeps failing for GraphQL (401, or "cannot see user" for everyone) is kept off GraphQL for 3 min after the first
+# failure and twice as long after every further one in a row (30 min for the "cannot see user" rest), up to this many hours; one
+# success starts it over, page fetches keep using the exit. A pause test on a 52-exit home pool: after 17 minutes without any
+# GraphQL, 32 exits still answered 401 to the first query and only 5-7 worked, so a flat 3-minute block just repeated the failure
+# (about a third of all requests were failed GraphQL attempts). When every exit is resting no GraphQL request is sent at all.
+graphql_rest_max_hours: 6

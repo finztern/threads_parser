@@ -220,6 +220,87 @@ class HiddenExit(unittest.TestCase):
         client.close()
 
 
+class ExitRest(unittest.TestCase):
+    """GraphQL stays off an exit that keeps failing, for longer each time, and no request is sent when all exits are resting."""
+
+    def test_rest_doubles_up_to_the_cap_and_a_success_starts_over(self):
+        client = rr_client(2)
+        exit_a = "http://10.0.0.0:80"
+        rests = []
+        for _ in range(8):
+            before = time.monotonic()
+            client._gql_rest(exit_a, 180.0)
+            rests.append(round(client._gql_block[exit_a] - before))
+        self.assertEqual(rests[:4], [180, 360, 720, 1440])
+        self.assertEqual(rests[-1], 6 * 3600)  # capped
+        client._gql_streak.pop(exit_a)  # what a success does
+        client._gql_rest(exit_a, 180.0)
+        self.assertAlmostEqual(client._gql_block[exit_a] - time.monotonic(), 180, delta=2)
+        client.close()
+
+    def test_a_401_rests_the_exit_longer_each_time_and_a_good_exit_takes_over(self):
+        from scraper.http_client import _GqlRejected
+
+        client = rr_client(2)
+        bad = client._pool._static._proxies[0]
+        calls = []
+
+        async def request(proxy, make, timeout):
+            calls.append(proxy)
+            if proxy == bad:
+                raise _GqlRejected(401, "gql")
+            return EMPTY_TAB
+
+        client._gql_request = request
+        client._user_ids["bob"] = "5"
+
+        async def go():
+            outcomes = []
+            for _ in range(3):
+                outcomes.append(await client.fetch_user_replies_gql("bob"))
+                client._gql_block[bad] = 0.0  # the rest is over (time passed)
+            return outcomes
+
+        outcomes = asyncio.run(go())
+        self.assertTrue(all(label == "ok" for label, _ in outcomes))  # the good exit answered every time
+        self.assertEqual(client._gql_streak[bad], 3)  # three 401s in a row
+        self.assertEqual(calls.count(bad), 3)
+        client._gql_rest(bad, 180.0)
+        self.assertGreater(client._gql_block[bad] - time.monotonic(), 180 * 2**3 - 5)  # 4th failure in a row: 8 x the base
+        client.close()
+
+    def test_when_every_exit_rests_no_request_is_sent(self):
+        client = rr_client(5)
+        client._user_ids["bob"] = "5"
+        fake = FakeGql(client, EMPTY_TAB)
+        for proxy in client._pool._static._proxies:
+            client._gql_block[proxy] = time.monotonic() + 1000
+        before = client.stats["requests"]
+        label, posts = asyncio.run(client.fetch_user_replies_gql("bob"))
+        self.assertEqual((label, posts), ("failed", []))
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(client.stats["requests"], before)
+        self.assertEqual(client.stats["gql_no_exit"], 1)
+        client.close()
+
+    def test_the_one_free_exit_among_many_is_found(self):
+        client = rr_client(12)
+        client._user_ids["bob"] = "5"
+        free = client._pool._static._proxies[7]
+        for proxy in client._pool._static._proxies:
+            if proxy != free:
+                client._gql_block[proxy] = time.monotonic() + 1000
+        fake = PerProxyGql(client, {}, default=EMPTY_TAB)
+
+        async def go():
+            return [await client.fetch_user_replies_gql("bob") for _ in range(5)]
+
+        results = asyncio.run(go())
+        self.assertTrue(all(label == "ok" for label, _ in results))
+        self.assertEqual(set(fake.calls), {free})
+        client.close()
+
+
 class AsyncSaves(unittest.TestCase):
     def test_registry_async_save_writes_the_same_data(self):
         folder = Path(tempfile.mkdtemp())
