@@ -15,7 +15,8 @@
 #   5. report: old (before) vs new averages, CPU/memory, key log lines, repeated warnings; saved to ../${NAME}_measure.txt
 # The new container keeps running afterwards. Secrets are removed from everything printed.
 # Settings (environment): MEASURE_MIN=30 WARM_CYCLES=2 NAME=threads_parser_new BRANCH=proxy-quality-scoring PARSER_CPUS=1.0
-#   RPS=<max_requests_per_second of the new one, unchanged when not set> PAUSE_OLD=1 (0 = leave the old GraphQL alone) DRY_RUN=1
+#   RPS=35 (max_requests_per_second of the new one) HOT_MIN=1500 (floor of the hot-page budget) SYNC_STATE=1 (start the new one from the
+#   old parser's budget/targets/hot posts/seen cache, see below) PAUSE_OLD=1 (0 = leave the old GraphQL alone) DRY_RUN=1
 set -uo pipefail
 
 BRANCH="${BRANCH:-proxy-quality-scoring}"
@@ -25,6 +26,9 @@ WARM_CYCLES="${WARM_CYCLES:-2}"
 STARTUP_MAX_MIN="${STARTUP_MAX_MIN:-20}"
 CPUS="${PARSER_CPUS:-1.0}"
 PAUSE_OLD="${PAUSE_OLD:-1}"
+RPS="${RPS:-35}"
+HOT_MIN="${HOT_MIN:-1500}"
+SYNC_STATE="${SYNC_STATE:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 POLL_S="${POLL_S:-20}"
 CFG="config.home.yaml"
@@ -156,7 +160,18 @@ if [ -f "$DEST/$CFG" ]; then
   set_key "$DEST/$CFG" autotune_ok_raise 0.70
   set_key "$DEST/$CFG" graphql_tabs true
   set_key "$DEST/$CFG" graphql_hot false
-  [ -n "${RPS:-}" ] && set_key "$DEST/$CFG" max_requests_per_second "$RPS"
+  set_key "$DEST/$CFG" max_requests_per_second "$RPS"
+  set_key "$DEST/$CFG" budget_hot_min "$HOT_MIN"
+fi
+
+# The second copy has the state of the day it was created (the auto-budget hill-climbs from it, and it drifted to few hot pages). With
+# SYNC_STATE it starts from the running parser's current files instead; its own user_ids.json (the old parser has none on disk) stays.
+if [ "$SYNC_STATE" = "1" ] && [ -d "$SRC/data" ] && [ -d "$DEST/data" ]; then
+  log "stopping the second container to copy the old parser's state (budget, targets, hot posts, seen cache)"
+  [ "$DRY_RUN" = "1" ] || ( cd "$DEST" && docker compose -p "$NAME" -f docker-compose.yml -f docker-compose.home.yml stop parser < /dev/null >/dev/null 2>&1 ) || true
+  for f in budget.json targets_state.json hot_posts.json seen_cache.json; do
+    [ -f "$SRC/data/$f" ] && [ "$DRY_RUN" != "1" ] && cp -p "$SRC/data/$f" "$DEST/data/$f" && log "copied $f"
+  done
 fi
 
 T_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

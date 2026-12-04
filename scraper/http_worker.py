@@ -189,7 +189,10 @@ async def http_runner(
             # With graphql_hot a hot page costs ~85 KB instead of ~1 MB, so the better direction is the opposite one, and a floor
             # keeps the hill-climb from sliding to the minimum (it did, after a restart left the pipeline empty).
             direction=1 if (cfg.get("graphql_hot", False) or not cfg.get("replies_tab", True)) else -1,
-            hot_bounds=(int(cfg.get("budget_hot_min", 1000)) if cfg.get("graphql_hot", False) else 100, 4000),
+            # budget_hot_min works with or without graphql_hot (default: 1000 with it, 100 without). In a 30-minute run without the
+            # floor the hill-climb slid to 265 hot pages per cycle (the tuned parser had ~2263) and sent/s fell from 22.9 to 14.5 at the
+            # same request rate: a hot page brings ~3 new items, a Replies-tab page ~1.
+            hot_bounds=(int(cfg.get("budget_hot_min", 1000 if cfg.get("graphql_hot", False) else 100)), 4000),
         )
         budget.load()
 
