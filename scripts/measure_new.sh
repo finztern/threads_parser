@@ -63,6 +63,34 @@ restore_old() {
 trap 'restore_old; rm -rf "$WORK"' EXIT
 trap 'echo; log "interrupted"; exit 130' INT TERM
 
+# Move the second copy to $1 without losing the changes you made to its config files: they are merged (git merge-file) with the
+# branch's new version of the same file; on a conflict your file is kept as it is (new keys then use the defaults in the code).
+update_copy() {
+  local sha="$1" old_head f others
+  old_head="$(git -C "$DEST" rev-parse HEAD)"
+  others="$(git -C "$DEST" status --porcelain --untracked-files=no | grep -v -E ' (config\.yaml|config\.home\.yaml)$' || true)"
+  [ -z "$others" ] || die "other local changes in $DEST would be lost, look at: git -C $DEST status"
+  for f in config.yaml config.home.yaml; do
+    if ! git -C "$DEST" diff --quiet -- "$f"; then
+      cp -p "$DEST/$f" "$WORK/mine_$f"
+      git -C "$DEST" show "$old_head:$f" > "$WORK/base_$f"
+    fi
+  done
+  git -C "$DEST" checkout -q -f --detach "$sha" || die "could not move $DEST to ${sha:0:8}"
+  for f in config.yaml config.home.yaml; do
+    [ -f "$WORK/mine_$f" ] || continue
+    git -C "$DEST" show "$sha:$f" > "$WORK/theirs_$f"
+    cp "$WORK/mine_$f" "$WORK/merged_$f"
+    if git merge-file -q "$WORK/merged_$f" "$WORK/base_$f" "$WORK/theirs_$f"; then
+      cat "$WORK/merged_$f" > "$DEST/$f"
+      log "$f of the second copy: your changes kept, new settings of the branch added"
+    else
+      cat "$WORK/mine_$f" > "$DEST/$f"
+      log "WARNING: $f of the second copy: your changes conflict with the branch's, your file is kept as it was"
+    fi
+  done
+}
+
 redact() {
   sed -E -e 's#(vless|vmess|trojan|hysteria2|hy2|ss|tuic)://[^[:space:]"]+#<node-link>#g' -e 's#[A-Za-z0-9_-]{40,}#<token>#g' \
          -e 's#(token|key|secret|password|auth)=[^&[:space:]]+#\1=<hidden>#gI'
@@ -106,6 +134,12 @@ keylines "$OLD" 20m > "$WORK/old_lines.txt"
 stats 0 < "$WORK/old_lines.txt" > "$WORK/old.kv"
 HOSTINFO="$(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null), $(free -m 2>/dev/null | awk '/Mem:/ {print $7" MB available"}')"
 
+COPY_EXISTS=0; [ -e "$DEST/.git" ] && COPY_EXISTS=1
+if [ "$COPY_EXISTS" = "1" ]; then  # fails early, before the old parser is touched
+  update_copy "$SHA"
+  log "$DEST is at ${SHA:0:8}"
+fi
+
 if [ "$PAUSE_OLD" = "1" ]; then
   cp -p "$SRC/$CFG" "$BACKUP"
   set_key "$SRC/$CFG" graphql_tabs false
@@ -113,11 +147,7 @@ if [ "$PAUSE_OLD" = "1" ]; then
   log "GraphQL paused in the old parser (it keeps running; restored at the end)"
 fi
 
-# --- the second copy: create it, or move it to the branch ---
-if [ -e "$DEST/.git" ]; then
-  git -C "$DEST" checkout -q --detach "$SHA" || die "could not move $DEST to ${SHA:0:8} (local changes in the way? see: git -C $DEST status)"
-  log "$DEST is at ${SHA:0:8}"
-else
+if [ "$COPY_EXISTS" = "0" ]; then
   log "no second copy yet: creating it with side_by_side.sh"
   git -C "$SRC" show "origin/$BRANCH:scripts/side_by_side.sh" | NAME="$NAME" BRANCH="$BRANCH" PARSER_CPUS="$CPUS" DRY_RUN="$DRY_RUN" bash -s || die "side_by_side.sh failed"
 fi
