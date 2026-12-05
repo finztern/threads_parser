@@ -36,6 +36,15 @@ fi
 [ -n "$CID" ] || die "no running parser container found (neither the second one nor the one of $SRC)"
 echo "running the probe inside: $WHERE"
 
+# PROBE_PY=probe_pages.py (see probe_pages.sh): another script of this directory, run in the same container with its own arguments.
+if [ -n "${PROBE_PY:-}" ]; then
+  docker exec "$CID" rm -rf /tmp/probe >/dev/null 2>&1 || true
+  docker cp "$TMP" "$CID:/tmp/probe" >/dev/null || die "could not copy the code into the container"
+  trap 'docker exec "$CID" rm -rf /tmp/probe >/dev/null 2>&1; rm -rf "$TMP"' EXIT
+  docker exec -w /app "$CID" python3 "/tmp/probe/scripts/$PROBE_PY" --nodes "${NODES:-6}" --hot-file /app/data/hot_posts.json --state /app/data/targets_state.json ${PROBE_ARGS:-} </dev/null
+  exit $?
+fi
+
 # Names from the log of the second container (a stopped one keeps its log), unless given as arguments.
 USERS=("$@")
 if [ ${#USERS[@]} -eq 0 ]; then
