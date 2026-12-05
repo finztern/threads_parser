@@ -17,6 +17,8 @@
 # Settings (environment): MEASURE_MIN=30 WARM_CYCLES=2 NAME=threads_parser_new BRANCH=proxy-quality-scoring PARSER_CPUS=1.0
 #   RPS=35 (max_requests_per_second of the new one) HOT_MIN=1500 (floor of the hot-page budget) SYNC_STATE=1 (start the new one from the
 #   old parser's budget/targets/hot posts/seen cache, see below) PAUSE_OLD=1 (0 = leave the old GraphQL alone) DRY_RUN=1
+#   SYNC_STATE and PAUSE_OLD apply only while the old parser runs; without it only the second container is (re)started and compared with itself
+#   PARSER_CPUS=<cores> (default: what the second container has now)
 set -uo pipefail
 
 BRANCH="${BRANCH:-proxy-quality-scoring}"
@@ -24,7 +26,7 @@ NAME="${NAME:-threads_parser_new}"
 MEASURE_MIN="${MEASURE_MIN:-30}"
 WARM_CYCLES="${WARM_CYCLES:-2}"
 STARTUP_MAX_MIN="${STARTUP_MAX_MIN:-20}"
-CPUS="${PARSER_CPUS:-1.0}"
+CPUS="${PARSER_CPUS:-}"  # empty: keep what the second container has now (1.0 when there is none)
 PAUSE_OLD="${PAUSE_OLD:-1}"
 RPS="${RPS:-35}"
 HOT_MIN="${HOT_MIN:-1500}"
@@ -50,8 +52,11 @@ git -C "$SRC" fetch -q origin "$BRANCH" || die "git fetch origin $BRANCH failed"
 SHA="$(git -C "$SRC" rev-parse "origin/$BRANCH")"
 
 container_of() { docker ps -q --filter "label=$1=$2" --filter "label=com.docker.compose.service=parser" | head -1; }
-OLD="$(container_of com.docker.compose.project.working_dir "$SRC")"
-[ -n "$OLD" ] || die "no running parser container of $SRC"
+OLD="$(container_of com.docker.compose.project.working_dir "$SRC")"   # may be empty: after the switch only the second copy runs
+if [ -z "$CPUS" ]; then
+  CPUS="$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$(docker ps -aq --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.service=parser" | head -1)" 2>/dev/null | awk '$1 > 0 { printf "%.1f", $1 / 1e9; found = 1 } END { if (!found) printf "1.0" }')"
+  [ -n "$CPUS" ] || CPUS="1.0"
+fi
 
 # In place on purpose ("cat >" keeps the inode): a single-file bind mount does not follow a replaced file.
 set_key() {  # set_key file key value
@@ -134,7 +139,10 @@ stats() {  # stats WARM
 
 # ---------------------------------------------------------------------------------------------------------------------------
 log "old parser ${OLD:0:12}, branch $BRANCH @ ${SHA:0:8}; report: $REPORT"
-keylines "$OLD" 20m > "$WORK/old_lines.txt"
+# The "before" numbers: the old parser; when it is not running (after the switch) the second container itself, as it was before this run.
+BASE_C="$OLD"; BASE_LABEL="old (before)"
+if [ -z "$BASE_C" ]; then BASE_C="$(container_of com.docker.compose.project "$NAME")"; BASE_LABEL="before (same)"; fi
+if [ -n "$BASE_C" ]; then keylines "$BASE_C" 20m > "$WORK/old_lines.txt"; else : > "$WORK/old_lines.txt"; fi
 stats 0 < "$WORK/old_lines.txt" > "$WORK/old.kv"
 HOSTINFO="$(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null), $(free -m 2>/dev/null | awk '/Mem:/ {print $7" MB available"}')"
 
@@ -144,7 +152,7 @@ if [ "$COPY_EXISTS" = "1" ]; then  # fails early, before the old parser is touch
   log "$DEST is at ${SHA:0:8}"
 fi
 
-if [ "$PAUSE_OLD" = "1" ]; then
+if [ "$PAUSE_OLD" = "1" ] && [ -n "$OLD" ]; then
   cp -p "$SRC/$CFG" "$BACKUP"
   set_key "$SRC/$CFG" graphql_tabs false
   set_key "$SRC/$CFG" graphql_hot false
@@ -166,7 +174,7 @@ fi
 
 # The second copy has the state of the day it was created (the auto-budget hill-climbs from it, and it drifted to few hot pages). With
 # SYNC_STATE it starts from the running parser's current files instead; its own user_ids.json (the old parser has none on disk) stays.
-if [ "$SYNC_STATE" = "1" ] && [ -d "$SRC/data" ] && [ -d "$DEST/data" ]; then
+if [ "$SYNC_STATE" = "1" ] && [ -n "$OLD" ] && [ -d "$SRC/data" ] && [ -d "$DEST/data" ]; then
   log "stopping the second container to copy the old parser's state (budget, targets, hot posts, seen cache)"
   [ "$DRY_RUN" = "1" ] || ( cd "$DEST" && docker compose -p "$NAME" -f docker-compose.yml -f docker-compose.home.yml stop parser < /dev/null >/dev/null 2>&1 ) || true
   for f in budget.json targets_state.json hot_posts.json seen_cache.json; do
@@ -211,12 +219,13 @@ restore_old
 {
   echo "MEASURE REPORT $(date '+%Y-%m-%d %H:%M:%S %Z')   host: $HOSTINFO"
   echo "branch $BRANCH @ ${SHA:0:8}; new container ${NEW:0:12} (cpus $CPUS); measured ${MEASURE_MIN} min after its first cycle, first ${WARM_CYCLES} cycles skipped"
-  echo "old parser: GraphQL paused during the run: $([ "$PAUSE_OLD" = "1" ] && echo yes || echo no); its numbers below are from the 20 min BEFORE the pause"
+  if [ -n "$OLD" ]; then echo "old parser: GraphQL paused during the run: $([ "$PAUSE_OLD" = "1" ] && echo yes || echo no); its numbers below are from the 20 min BEFORE the pause"
+  else echo "no old parser running: the left column is this container's own last 20 min before the run (different settings, same state)"; fi
   echo
   echo "== 1. averages per cycle"
-  awk 'FNR==NR { o[$1] = $2; next } { n[$1] = $2; keys[$1] = 1 } END {
+  awk -v lab="$BASE_LABEL" 'FNR==NR { o[$1] = $2; next } { n[$1] = $2; keys[$1] = 1 } END {
          for (k in o) keys[k] = 1
-         printf "%-28s %12s %12s\n", "metric", "old (before)", "new"
+         printf "%-28s %12s %12s\n", "metric", lab, "new"
          split("cycles_counted sent_per_s req_per_s requests_per_cycle proxies_ok_pct decoded_MB_per_s loop_lag_s loop_lag_max_s 401_gql_per_cycle gql_tab_ok_per_cycle gql_tab_to_page_per_cycle no_free_exit_per_cycle exits_rested_per_cycle", order, " ")
          for (i = 1; i in order; i++) { k = order[i]; if (k in keys) printf "%-28s %12s %12s\n", k, (k in o ? o[k] : "-"), (k in n ? n[k] : "-") }
        }' "$WORK/old.kv" "$WORK/new.kv"
