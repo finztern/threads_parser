@@ -158,7 +158,9 @@ fi
 
 ID1="" ID2="" ID3=""
 if [ "$DRY_RUN" != "1" ]; then
-  ID1="$(service_container parser)"; ID2="$(service_container parser2)"; ID3="$(service_container parser3)"
+  ID1="$(service_container parser)"
+  [ "$SHARDS" -ge 2 ] && ID2="$(service_container parser2)"
+  [ "$SHARDS" -ge 3 ] && ID3="$(service_container parser3)"
   log "waiting for the first cycle of every process (max ${STARTUP_MAX_MIN} min)"
   waited=0
   while [ "$waited" -lt $((STARTUP_MAX_MIN * 60)) ]; do
