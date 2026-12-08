@@ -21,3 +21,7 @@ home/state/
 scripts/_samples/
 sub.txt
 sub_*.txt
+data2/
+data3/
+debug2/
+debug3/

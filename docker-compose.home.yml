@@ -25,3 +25,64 @@ services:
     # else on the machine, the event loop stalls and requests time out). Raise it in .env (PARSER_CPU_SHARES=1024) only if the parser
     # may take CPU from the other services of this host.
     cpu_shares: ${PARSER_CPU_SHARES:-256}
+
+  # More parser processes on this machine (shards). One asyncio loop tops out at ~60-85 req/s (its main thread, whatever CPU limit the
+  # container has), so a higher rate needs more processes: each one owns the usernames with crc32 % N == i and has its own state.
+  # .env (the same N everywhere): PARSER_SHARD=0/3  PARSER2_SHARD=1/3  PARSER3_SHARD=2/3   PARSER2_CPUS / PARSER3_CPUS (default PARSER_CPUS)
+  # docker compose -f docker-compose.yml -f docker-compose.home.yml --profile p2 --profile p3 up -d --build parser parser2 parser3
+  # (scripts/scale_test.sh does all of it, including copying the state into data2/ data3/.)
+  parser2:
+    network_mode: host
+    extra_hosts: !reset []
+    environment:
+      STORE_ENDPOINT: ${STORE_ENDPOINT:-http://127.0.0.1:9000/store_items}
+      VPN_ONLY: "1"
+      TOR_INSTANCES: "0"
+      CONFIG_OVERLAY: /app/config.home.yaml
+    volumes:
+      - ./proxies.txt:/app/proxies.txt:ro
+      - ./vpn:/app/vpn:ro
+      - ./targets.txt:/app/targets.txt:ro
+      - ./config.yaml:/app/config.yaml
+      - ./config.home.yaml:/app/config.home.yaml:ro
+      - ./debug2:/app/debug
+      - ./data2:/app/data
+    cpus: ${PARSER2_CPUS:-${PARSER_CPUS:-1.5}}
+    cpu_shares: ${PARSER_CPU_SHARES:-256}
+
+  parser3:
+    profiles: ["p3"]
+    build: .
+    shm_size: 512m
+    env_file: .env
+    network_mode: host
+    environment:
+      STORE_ENDPOINT: ${STORE_ENDPOINT:-http://127.0.0.1:9000/store_items}
+      VPN_ONLY: "1"
+      TOR_INSTANCES: "0"
+      CONFIG_OVERLAY: /app/config.home.yaml
+      PARSER_SHARD: ${PARSER3_SHARD:-}
+      PROFILE_SECONDS: ${PROFILE_SECONDS:-0}
+      MALLOC_MMAP_THRESHOLD_: ${MALLOC_MMAP_THRESHOLD_:-262144}
+      MALLOC_TRIM_THRESHOLD_: ${MALLOC_TRIM_THRESHOLD_:-262144}
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-2}
+    volumes:
+      - ./proxies.txt:/app/proxies.txt:ro
+      - ./vpn:/app/vpn:ro
+      - ./targets.txt:/app/targets.txt:ro
+      - ./config.yaml:/app/config.yaml
+      - ./config.home.yaml:/app/config.home.yaml:ro
+      - ./debug3:/app/debug
+      - ./data3:/app/data
+    cpus: ${PARSER3_CPUS:-${PARSER_CPUS:-1.5}}
+    cpu_shares: ${PARSER_CPU_SHARES:-256}
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    restart: unless-stopped
