@@ -3,6 +3,8 @@ TokenBucket, batch-send to store_items via pipeline.send_batch.
 """
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -22,6 +24,21 @@ def age_bucket(post: RawThreadsPost, now: datetime) -> int:
 from scraper.pipeline import RawThreadsPost, build_payload, check_url_duplicates, send_batch
 from scraper.state import SeenCache, TokenBucket
 from scraper.textfilter import skip_reason
+
+
+def record_sent(ids, path: str | None = None) -> None:
+    """Audit hook: append "epoch<TAB>id" of every item the collector confirmed to the file in SENT_IDS_FILE (unset = off). With several
+    parser processes this is how the number of DIFFERENT items sent per second is counted (an item that two shards both send counts twice
+    in their sent/s, once here)."""
+    path = path if path is not None else os.getenv("SENT_IDS_FILE", "")
+    if not path or not ids:
+        return
+    now = int(time.time())
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("".join(f"{now}\t{item}\n" for item in ids))
+    except OSError:
+        pass  # an audit must never stop the parser
 
 
 async def dispatch_posts(
@@ -116,6 +133,7 @@ async def dispatch_posts(
         chunk = to_send[i : i + batch_max_items]
         payloads = [build_payload(p) for p in chunk]
         confirmed_ids, failed_ids = await send_batch(client, store_endpoint, payloads)
+        record_sent([p.external_id for p in chunk if p.external_id in confirmed_ids])
 
         for post in chunk:
             if post.external_id in confirmed_ids:

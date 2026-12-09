@@ -29,6 +29,7 @@ RPS="${RPS:-0}"; SEND_RATE="${SEND_RATE:-160}"
 VPN_KEEP="${VPN_KEEP:-100}"; VPN_CANDIDATES="${VPN_CANDIDATES:-250}"
 HOT_MIN="${HOT_MIN:-1500}"
 DRY_RUN="${DRY_RUN:-0}"
+AUDIT="${AUDIT:-1}"
 POLL_S="${POLL_S:-20}"
 CFG="config.home.yaml"
 
@@ -84,22 +85,31 @@ update_copy() {  # as in measure_new.sh: keep the user's changes in the copy's c
   done
 }
 
-stats() {  # stats WARM < key lines  -> "name value" lines (averages over the cycles after the first WARM)
+stats() {  # stats WARM < key lines  -> "name value" lines (averages over the VALID cycles after the first WARM)
+  # A cycle with fewer than 50 requests or an empty exit pool (proxies_ok=0/0) is an idle one (no exits yet): it counts for nothing, together
+  # with the lines that belong to it. In one test a process spent 20 minutes in such cycles and 515 of them spoiled its average.
   awk -v warm="$1" '
     function add(k, v) { sum[k] += v; cnt[k]++; if (!(k in mx) || v > mx[k]) mx[k] = v }
-    /http cycle:/ { cycles++ }
-    cycles <= warm { next }
+    BEGIN { skipping = 1 }
     /http cycle:/ {
-      if (match($0, /requests=[0-9]+/)) add("requests_per_cycle", substr($0, RSTART + 9, RLENGTH - 9))
-      if (match($0, /proxies_ok=[0-9]+\/[0-9]+/)) { split(substr($0, RSTART + 11, RLENGTH - 11), p, "/"); add("proxies_ok_pct", 100 * p[1] / p[2]) }
+      req = 0; den = 0; ok = 0
+      if (match($0, /requests=[0-9]+/)) req = substr($0, RSTART + 9, RLENGTH - 9) + 0
+      if (match($0, /proxies_ok=[0-9]+\/[0-9]+/)) { split(substr($0, RSTART + 11, RLENGTH - 11), p, "/"); ok = p[1] + 0; den = p[2] + 0 }
+      if (req < 50 || den == 0) { skipping = 1; next }
+      valid++
+      if (valid <= warm) { skipping = 1; next }
+      skipping = 0
+      add("requests_per_cycle", req); add("proxies_ok_pct", 100 * ok / den)
       if (match($0, /\([0-9.]+ sent\/s, [0-9.]+ req\/s\)/)) { s = substr($0, RSTART + 1, RLENGTH - 2); split(s, q, " "); add("sent_per_s", q[1]); add("req_per_s", q[3]) }
+      next
     }
+    skipping { next }
     /event loop lag: max=/ { if (match($0, /max=[0-9.]+/)) add("loop_lag_s", substr($0, RSTART + 4, RLENGTH - 4)) }
     /traffic \(decoded\)/ { if (match($0, /[0-9.]+ MB\/s/)) add("decoded_MB_per_s", substr($0, RSTART, RLENGTH - 5)) }
     /blocked\/bad pages/ { v = 0; if (match($0, /[0-9]+x 401_gql/)) v = substr($0, RSTART, RLENGTH - 8) + 0; add("401_gql_per_cycle", v)
                            w = 0; if (match($0, /[0-9]+x 429_[a-z]+/)) w = substr($0, RSTART, RLENGTH) + 0; add("429_per_cycle", w) }
     END {
-      printf "cycles_counted %d\n", (cycles > warm ? cycles - warm : 0)
+      printf "cycles_counted %d\n", (valid > warm ? valid - warm : 0)
       for (k in sum) printf "%s %.2f\n", k, sum[k] / cnt[k]
       if ("loop_lag_s" in mx) printf "loop_lag_max_s %.2f\n", mx["loop_lag_s"]
     }'
@@ -126,6 +136,7 @@ else
   set_env PARSER_SHARD "0/$SHARDS"; set_env PARSER2_SHARD "1/$SHARDS"
   [ "$SHARDS" = "3" ] && set_env PARSER3_SHARD "2/3"
 fi
+[ "$AUDIT" = "1" ] && set_env SENT_IDS_FILE /app/debug/sent_ids.txt   # every process writes the ids the collector confirmed
 set_env PARSER_CPUS "$CPUS_EACH"; set_env PARSER2_CPUS "$CPUS_EACH"; set_env PARSER3_CPUS "$CPUS_EACH"
 
 COMPOSE=(docker compose -p "$NAME" --profile p2 --profile p3 -f docker-compose.yml -f docker-compose.home.yml)
@@ -156,20 +167,26 @@ else
   if [ "$SHARDS" = "1" ]; then ( cd "$DEST" && "${COMPOSE[@]}" stop parser2 parser3 < /dev/null >/dev/null 2>&1 ) || true; fi
 fi
 
-ID1="" ID2="" ID3=""
+ID1="" ID2="" ID3=""; T_MEAS="$(date +%s)"
 if [ "$DRY_RUN" != "1" ]; then
   ID1="$(service_container parser)"
   [ "$SHARDS" -ge 2 ] && ID2="$(service_container parser2)"
   [ "$SHARDS" -ge 3 ] && ID3="$(service_container parser3)"
   log "waiting for the first cycle of every process (max ${STARTUP_MAX_MIN} min)"
-  waited=0
+  waited=0; A_START="$(date +%s)"
   while [ "$waited" -lt $((STARTUP_MAX_MIN * 60)) ]; do
     ready=1
-    for id in $ID1 $ID2 $ID3; do [ "$(docker logs --since "$T_START" "$id" 2>&1 | grep -c 'http cycle' || true)" -ge 1 ] || ready=0; done
+    for id in $ID1 $ID2 $ID3; do
+      # ready = a real cycle (100+ requests), not an idle one while the exits are still being tested
+      if [ -s "$WORK/ready_$id" ] || [ "$(docker logs --since "$T_START" "$id" 2>&1 | grep -cE 'http cycle:.*requests=[0-9]{3,}' || true)" -ge 1 ]; then
+        [ -s "$WORK/ready_$id" ] || echo $(( $(date +%s) - A_START )) > "$WORK/ready_$id"
+      else ready=0; fi
+    done
     [ "$ready" = "1" ] && break
     sleep "$POLL_S"; waited=$((waited + POLL_S))
   done
-  log "measuring for ${MEASURE_MIN} min (the first ${WARM_CYCLES} cycles of each process are not counted)"
+  T_MEAS="$(date +%s)"
+  log "measuring for ${MEASURE_MIN} min (the first ${WARM_CYCLES} real cycles of each process are not counted)"
   t=0
   while [ "$t" -lt "$MEASURE_MIN" ]; do
     sleep 60; t=$((t + 1))
@@ -204,12 +221,40 @@ done
            if (k == "loop_lag_max_s") printf " %9.2f\n", mx; else if (k in isum) printf " %9.2f\n", t; else printf " %9.2f\n", (m ? t / m : 0)
          } }' "$WORK/before.kv" $(for p in $COLS; do echo "$WORK/$p.kv"; done)
   echo
+  echo "== shard check (SHARDS=$SHARDS): every process must own only its part, and the cycles must have been real ones"
+  n=0
+  for id in $ID1 $ID2 $ID3; do
+    n=$((n + 1))
+    env_shard="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | grep -E '^PARSER_SHARD=' | head -1)"
+    owns="$(docker logs "$id" 2>&1 | grep -c 'owns only its part' || true)"
+    known="$(grep 'http cycle' "$WORK/p${n}_lines.txt" | tail -1 | grep -o 'known=[0-9]*' || true)"
+    echo "  process $n (${id:0:12}): ${env_shard:-PARSER_SHARD= (empty)}; log says it owns only its part: $([ "${owns:-0}" -gt 0 ] && echo yes || echo NO); last cycle $known; first real cycle after $(cat "$WORK/ready_$id" 2>/dev/null || echo '?') s"
+    if [ "$SHARDS" -ge 2 ] && [ "${owns:-0}" -eq 0 ]; then echo "  WARNING: process $n is not sharded: it fetches the same targets as the others (the totals below count the same items more than once)"; fi
+  done
+  if [ "$AUDIT" = "1" ]; then
+    echo
+    echo "== different items sent (from the ids every process wrote), window since the measurement began: $(( $(date +%s) - T_MEAS )) s"
+    files=(); for d in debug debug2 debug3; do [ -f "$DEST/$d/sent_ids.txt" ] && files+=("$DEST/$d/sent_ids.txt"); done
+    if [ ${#files[@]} -gt 0 ]; then
+      win=$(( $(date +%s) - T_MEAS )); [ "$win" -gt 0 ] || win=1
+      tot=0
+      for f in "${files[@]}"; do c="$(awk -F'\t' -v t="$T_MEAS" '$1 >= t' "$f" | wc -l)"; echo "  $(basename "$(dirname "$f")"): $c items confirmed"; tot=$((tot + c)); done
+      uniq_n="$(cat "${files[@]}" | awk -F'\t' -v t="$T_MEAS" '$1 >= t { print $2 }' | sort -u | wc -l)"
+      echo "  all processes: $tot confirmed, $uniq_n DIFFERENT, $((tot - uniq_n)) sent by more than one process"
+      awk -v u="$uniq_n" -v t="$tot" -v w="$win" 'BEGIN { printf "  => %.1f different items per second (%.1f per second if repeats are counted)\n", u / w, t / w }'
+    else
+      echo "  no sent_ids.txt files (the processes were started before AUDIT was on?)"
+    fi
+  fi
+  echo
   echo "== CPU / memory of every container (3 samples), host load"
   for id in $ID1 $ID2 $ID3; do
     echo "container ${id:0:12}:"
     for s in 1 2 3; do docker stats --no-stream --format '  cpu={{.CPUPerc}} mem={{.MemUsage}}' "$id" 2>&1; [ "$s" -lt 3 ] && sleep 3; done
   done
   echo "host: $(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+  load1="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
+  awk -v l="${load1:-0}" -v c="$(nproc)" 'BEGIN { if (l > 1.5 * c) printf "  WARNING: the host is oversubscribed (load %.1f on %d cpus): the containers cannot get the cores they were given, the numbers are lower than the hardware would give\n", l, c }'
   echo
   echo "== last key log lines of process 1 and the others' last cycle"
   tail -n 8 "$WORK/p1_lines.txt" 2>/dev/null
