@@ -101,3 +101,19 @@ class Structure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SentIdsAudit(unittest.TestCase):
+    def test_record_sent_writes_epoch_and_id_and_is_off_without_a_path(self):
+        from scraper.worker import record_sent
+
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, "sent_ids.txt")
+        record_sent(["a1", "b2"], path)
+        record_sent([], path)  # nothing to write
+        record_sent(["c3"], path)
+        lines = Path(path).read_text().splitlines()
+        self.assertEqual([line.split("\t")[1] for line in lines], ["a1", "b2", "c3"])
+        self.assertTrue(all(line.split("\t")[0].isdigit() for line in lines))
+        record_sent(["x"], "")  # off: no path, no file, no error
+        record_sent(["x"], os.path.join(folder, "missing_dir", "f.txt"))  # an unwritable path never stops the parser
