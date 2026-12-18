@@ -61,6 +61,21 @@ set_env() {  # set_env KEY value in $DEST/.env
   cat "$tmp" > "$f"; rm -f "$tmp"
 }
 service_container() { docker ps -q --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.service=$1" | head -1; }
+owned_pct() {  # share (%) of the names in this process's state file that its OWN shard owns by the code's rule; "n/a" = no shard or no file.
+  # The log line "owns only its part" is not used: it is printed once at start and is gone as soon as the log rotates (it was, after 3 days).
+  docker exec -i "$1" python3 - <<'PY' 2>/dev/null || echo "n/a"
+import json, os, sys
+sys.path.insert(0, os.getenv("APP_CODE", "/app"))
+from scraper.shard import make_owner
+owner = make_owner(os.getenv("PARSER_SHARD", ""))
+try:
+    names = list(json.load(open(os.getenv("APP_DIR", "/app") + "/data/targets_state.json")).get("targets", {}))
+except Exception:
+    names = []
+print("n/a" if owner is None or not names else round(100 * sum(1 for n in names if owner(n)) / len(names)))
+PY
+}
+
 redact() {
   sed -E -e 's#(vless|vmess|trojan|hysteria2|hy2|ss|tuic)://[^[:space:]"]+#<node-link>#g' -e 's#[A-Za-z0-9_-]{40,}#<token>#g' \
          -e 's#(token|key|secret|password|auth)=[^&[:space:]]+#\1=<hidden>#gI'
@@ -221,15 +236,18 @@ done
            if (k == "loop_lag_max_s") printf " %9.2f\n", mx; else if (k in isum) printf " %9.2f\n", t; else printf " %9.2f\n", (m ? t / m : 0)
          } }' "$WORK/before.kv" $(for p in $COLS; do echo "$WORK/$p.kv"; done)
   echo
-  echo "== shard check (SHARDS=$SHARDS): every process must own only its part, and the cycles must have been real ones"
+  echo "== shard check (SHARDS=$SHARDS): every process must keep only the names of its own shard (state names owned by its shard = ~100%), and the cycles must have been real ones"
   n=0
   for id in $ID1 $ID2 $ID3; do
     n=$((n + 1))
     env_shard="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | grep -E '^PARSER_SHARD=' | head -1)"
-    owns="$(docker logs "$id" 2>&1 | grep -c 'owns only its part' || true)"
+    owned="$(owned_pct "$id")"
     known="$(grep 'http cycle' "$WORK/p${n}_lines.txt" | tail -1 | grep -o 'known=[0-9]*' || true)"
-    echo "  process $n (${id:0:12}): ${env_shard:-PARSER_SHARD= (empty)}; log says it owns only its part: $([ "${owns:-0}" -gt 0 ] && echo yes || echo NO); last cycle $known; first real cycle after $(cat "$WORK/ready_$id" 2>/dev/null || echo '?') s"
-    if [ "$SHARDS" -ge 2 ] && [ "${owns:-0}" -eq 0 ]; then echo "  WARNING: process $n is not sharded: it fetches the same targets as the others (the totals below count the same items more than once)"; fi
+    echo "  process $n (${id:0:12}): ${env_shard:-PARSER_SHARD= (empty)}; state names owned by its shard: ${owned}%; last cycle $known; first real cycle after $(cat "$WORK/ready_$id" 2>/dev/null || echo '?') s"
+    if [ "$SHARDS" -ge 2 ]; then
+      if [ "$owned" = "n/a" ]; then echo "  WARNING: process $n has no working shard: it fetches the same targets as the others (the totals below count the same items more than once)"
+      elif [ "$owned" -lt 95 ]; then echo "  WARNING: process $n keeps names of other shards (only $owned% are its own): the sharding is not active"; fi
+    fi
   done
   if [ "$AUDIT" = "1" ]; then
     echo

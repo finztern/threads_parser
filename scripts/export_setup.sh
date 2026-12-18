@@ -32,6 +32,21 @@ PROJ_DIR="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.projec
 [ -d "$PROJ_DIR" ] || die "project directory $PROJ_DIR not found"
 CID2="$(find_container parser2 "$PROJECT")"; CID3="$(find_container parser3 "$PROJECT")"
 
+owned_pct() {  # share (%) of the names in this process's state file that its OWN shard owns by the code's rule; "n/a" = no shard or no file.
+  # The log line "owns only its part" is not used: it is printed once at start and is gone as soon as the log rotates (it was, after 3 days).
+  docker exec -i "$1" python3 - <<'PY' 2>/dev/null || echo "n/a"
+import json, os, sys
+sys.path.insert(0, os.getenv("APP_CODE", "/app"))
+from scraper.shard import make_owner
+owner = make_owner(os.getenv("PARSER_SHARD", ""))
+try:
+    names = list(json.load(open(os.getenv("APP_DIR", "/app") + "/data/targets_state.json")).get("targets", {}))
+except Exception:
+    names = []
+print("n/a" if owner is None or not names else round(100 * sum(1 for n in names if owner(n)) / len(names)))
+PY
+}
+
 envof() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null; }
 mask_url() { sed -E 's#(https?://)[^/@]*@#\1***@#'; }
 SECRET_KEYS='[A-Za-z0-9_]*(SUB|TOKEN|SECRET|PASS|KEY|SOURCES_EXTRA)[A-Za-z0-9_]*'
@@ -41,7 +56,7 @@ DESC="$(git -C "$PROJ_DIR" describe --tags --always 2>/dev/null || echo "$SHA")"
 REMOTE="$(git -C "$PROJ_DIR" remote get-url origin 2>/dev/null | mask_url)"
 BRANCHES="$(git -C "$PROJ_DIR" branch -r --contains "$SHA" 2>/dev/null | sed 's/^ *//' | head -3 | tr '\n' ' ')"
 
-N=0; SHARD_LIST=""; CPU_LIST=""; OWNS_FIRST=0
+N=0; SHARD_LIST=""; CPU_LIST=""
 {
   echo "SETUP SNAPSHOT $(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "host: $(nproc) cpus, $(free -m 2>/dev/null | awk '/Mem:/ {print $2" MB ram"}'), load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); docker $(docker version --format '{{.Server.Version}}' 2>/dev/null), compose $(docker compose version --short 2>/dev/null)"
@@ -57,16 +72,17 @@ N=0; SHARD_LIST=""; CPU_LIST=""; OWNS_FIRST=0
     cpus="$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$id" | awk '{ printf "%.1f", $1 / 1e9 }')"
     shares="$(docker inspect -f '{{.HostConfig.CpuShares}}' "$id")"
     shard="$(envof "$id" | grep -E '^PARSER_SHARD=' | head -1 | cut -d= -f2-)"
-    owns="$(docker logs "$id" 2>&1 | grep -c 'owns only its part' || true)"   # grep -c, not -q: with pipefail an early exit of grep fails the pipe
-    [ "$N" -eq 1 ] && OWNS_FIRST="${owns:-0}"
+    owned="$(owned_pct "$id")"
     started="$(docker inspect -f '{{.State.StartedAt}}' "$id")"
     last="$(docker logs --since 30m "$id" 2>&1 | grep 'http cycle' | tail -1 | sed -E 's/.*(requests=[0-9]+).*(known=[0-9]+).*\| ([0-9]+s \(.*\))$/\1 \2 \3/' | cut -c1-120)"
-    echo "  $svc (${id:0:12}): cpus=$cpus cpu_shares=$shares PARSER_SHARD='${shard}' owns-only-its-part-in-log=$([ "${owns:-0}" -gt 0 ] && echo yes || echo NO) started=$started"
+    echo "  $svc (${id:0:12}): cpus=$cpus cpu_shares=$shares PARSER_SHARD='${shard}' state-names-owned-by-its-shard=${owned}% started=$started"
     echo "      last cycle: ${last:-none in the last 30 min}"
     SHARD_LIST="$SHARD_LIST${SHARD_LIST:+,}${shard:-}"; CPU_LIST="$CPU_LIST${CPU_LIST:+,}$cpus"
-    if [ "$N" -ge 2 ] && [ -z "${shard:-}" ]; then echo "  WARNING: $svc runs with an EMPTY PARSER_SHARD while there are several processes: it fetches everything the others fetch (items would be sent twice)"; fi
+    if [ "$N" -ge 2 ]; then
+      if [ -z "${shard:-}" ] || [ "$owned" = "n/a" ]; then echo "  WARNING: $svc has no working shard (PARSER_SHARD='${shard:-}', owned: $owned): it fetches everything the others fetch (items would be sent twice)"
+      elif [ "$owned" -lt 95 ]; then echo "  WARNING: $svc keeps names of other shards (only $owned% are its own): the sharding is not active"; fi
+    fi
   done
-  if [ "$N" -ge 2 ] && [ "${OWNS_FIRST:-0}" -eq 0 ]; then echo "  WARNING: the first process does not say it owns only its part either"; fi
   echo
   echo "== config.home.yaml (the lines in effect)"; grep -vE '^\s*#|^\s*$' "$PROJ_DIR/config.home.yaml" 2>/dev/null
   echo
