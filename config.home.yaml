@@ -1,18 +1,31 @@
-# Home preset: merged over config.yaml (CONFIG_OVERLAY). Lower volume, only the own subscription as exits.
-http_concurrency: 40
-http_concurrency_min: 20
-http_concurrency_max: 80
-# Global cap on requests per second (home uplink / CPU); raise step by step while the exits hold.
-max_requests_per_second: 25
+# Preset for the own-subscription mode (docker-compose.home.yml), merged over config.yaml (CONFIG_OVERLAY). Tuned on a home machine with ~60 exits:
+# one process reaches ~60-70 req/s on ~2 cores; for more, scripts/up.sh starts several processes (shards). Values are per process.
+http_concurrency: 100
+http_concurrency_min: 40
+http_concurrency_max: 220
+# 0 = no global cap: autotune finds the rate (a cap of 20-35 was what held the second copy back in the first tests).
+max_requests_per_second: 0
 static_proxy_share: 1.0
 # Free lists off: only the subscription from VPN_SOURCES_EXTRA (vpn_sources must stay empty for the sing-box path).
 proxy_sources: []
 vpn_sources: []
 vpn_refresh_minutes: 30
-vpn_candidates: 150
-vpn_keep: 60
+# Exits per process: the subscription is tested (vpn_candidates) and the fastest that open Threads are kept.
+vpn_candidates: 250
+vpn_keep: 100
 vpn_max_latency_seconds: 8.0
 vpn_probe_concurrency: 10
 hot_posts_per_cycle: 400
-budget_hot_min: 100
+# Floor of the hot-page budget per process; scripts/up.sh sets it to 1500 / number of processes (without a floor the hill-climb slid to ~265).
+budget_hot_min: 750
 search_on: false
+profile_page_ratio: 0.05
+# GraphQL for the Replies tab only (a few exits still allow it); hot post pages stay on the HTML page.
+graphql_hot: false
+graphql_tabs: true
+proxy_error_cooldown_seconds: 180
+# With ~60-100 own exits a fifth of them resting after errors is normal: do not let autotune sit at its minimum.
+autotune_ok_backoff: 0.60
+autotune_ok_raise: 0.70
+# Send rate cap per process (items per second).
+target_rate_per_second: 160
